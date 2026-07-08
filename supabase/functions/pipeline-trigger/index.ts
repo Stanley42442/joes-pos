@@ -1,18 +1,18 @@
 /**
  * POS Dashboard — Pipeline Trigger Edge Function
  *
- * This function is invoked on a cron schedule by Supabase.
- * It signs a payload and POSTs to the Railway-hosted Python
- * pipeline service, then logs the outcome to pipeline_runs.
+ * Runs every hour via Supabase cron.
+ * Checks `app_settings.pipeline_run_hour` and only triggers
+ * the Render-hosted Python pipeline when the current UTC hour matches.
  *
  * DEPLOY:
  *   supabase functions deploy pipeline-trigger --no-verify-jwt
  *
- * SCHEDULE (set in Supabase Dashboard → Edge Functions → pipeline-trigger):
- *   Cron expression:  45 23 * * *   (11:45 PM every night, UTC)
+ * SCHEDULE (Supabase Dashboard → Edge Functions → pipeline-trigger):
+ *   Cron expression:  0 * * * *   (top of every hour, UTC)
  *
- * REQUIRED SECRETS (set via Supabase Dashboard → Edge Functions → Secrets):
- *   PIPELINE_SERVICE_URL      https://your-app.railway.app
+ * REQUIRED SECRETS (Supabase Dashboard → Edge Functions → Secrets):
+ *   PIPELINE_SERVICE_URL      https://your-app.onrender.com
  *   PIPELINE_WEBHOOK_SECRET   (same value as in your .envrc)
  *   SUPABASE_URL              (auto-injected by Supabase)
  *   SUPABASE_SERVICE_ROLE_KEY (auto-injected by Supabase)
@@ -20,11 +20,10 @@
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
-// ── Environment ────────────────────────────────────────────────
-const PIPELINE_SERVICE_URL  = Deno.env.get("PIPELINE_SERVICE_URL") ?? "";
+const PIPELINE_SERVICE_URL    = Deno.env.get("PIPELINE_SERVICE_URL") ?? "";
 const PIPELINE_WEBHOOK_SECRET = Deno.env.get("PIPELINE_WEBHOOK_SECRET") ?? "";
-const SUPABASE_URL          = Deno.env.get("SUPABASE_URL") ?? "";
-const SUPABASE_SERVICE_KEY  = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+const SUPABASE_URL            = Deno.env.get("SUPABASE_URL") ?? "";
+const SUPABASE_SERVICE_KEY    = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
 
 // ── HMAC-SHA256 signature ──────────────────────────────────────
 async function signPayload(payload: string, secret: string): Promise<string> {
@@ -50,12 +49,11 @@ async function signPayload(payload: string, secret: string): Promise<string> {
 
 // ── Log run to Supabase ────────────────────────────────────────
 async function logRun(
-  status: "success" | "failed" | "timeout",
+  status: "success" | "failed" | "timeout" | "skipped",
   httpStatus: number | null,
   result: unknown
 ): Promise<void> {
   if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) return;
-
   const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
   const { error } = await supabase.from("pipeline_runs").insert({
     triggered_at: new Date().toISOString(),
@@ -63,16 +61,48 @@ async function logRun(
     http_status: httpStatus,
     result,
   });
+  if (error) console.error("Failed to log pipeline run:", error.message);
+}
 
-  if (error) {
-    console.error("Failed to log pipeline run:", error.message);
+// ── Read preferred run hour from app_settings ──────────────────
+async function getPreferredRunHour(): Promise<number> {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) return 22; // default fallback
+
+  const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
+  const { data, error } = await supabase
+    .from("app_settings")
+    .select("value")
+    .eq("key", "pipeline_run_hour")
+    .single();
+
+  if (error || !data) {
+    console.warn("Could not read pipeline_run_hour from app_settings, using default 22.");
+    return 22;
   }
+
+  const hour = parseInt(data.value, 10);
+  return isNaN(hour) ? 22 : Math.max(0, Math.min(23, hour));
 }
 
 // ── Main handler ───────────────────────────────────────────────
 Deno.serve(async (_req: Request) => {
-  const triggeredAt = new Date().toISOString();
-  console.log(`Pipeline trigger fired at ${triggeredAt}`);
+  const now            = new Date();
+  const currentHour    = now.getUTCHours();
+  const triggeredAt    = now.toISOString();
+  const preferredHour  = await getPreferredRunHour();
+
+  console.log(`Current UTC hour: ${currentHour}, preferred run hour: ${preferredHour}`);
+
+  // ── Hour check — skip if it's not time yet ───────────────────
+  if (currentHour !== preferredHour) {
+    const msg = `Skipping — not the scheduled hour (${currentHour} ≠ ${preferredHour} UTC)`;
+    console.log(msg);
+    // Don't log skips to pipeline_runs — would create 23 noise rows per day
+    return new Response(JSON.stringify({ status: "skipped", message: msg }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
 
   // ── Config guard ─────────────────────────────────────────────
   if (!PIPELINE_SERVICE_URL) {
@@ -95,15 +125,14 @@ Deno.serve(async (_req: Request) => {
     ? await signPayload(payload, PIPELINE_WEBHOOK_SECRET)
     : "";
 
-  // ── Call the Python pipeline service ─────────────────────────
+  // ── Call the Python pipeline on Render ───────────────────────
   const targetUrl = `${PIPELINE_SERVICE_URL.replace(/\/$/, "")}/run`;
-  console.log(`POSTing to ${targetUrl}`);
+  console.log(`Hour matched — triggering pipeline at ${targetUrl}`);
 
   let httpStatus: number | null = null;
   let result: unknown;
 
   try {
-    // 25-second timeout — Railway free tier keeps the process alive
     const controller = new AbortController();
     const timeout    = setTimeout(() => controller.abort(), 25_000);
 
@@ -123,8 +152,7 @@ Deno.serve(async (_req: Request) => {
 
     console.log(`Pipeline responded ${httpStatus}:`, JSON.stringify(result));
 
-    const runStatus = response.ok ? "success" : "failed";
-    await logRun(runStatus, httpStatus, result);
+    await logRun(response.ok ? "success" : "failed", httpStatus, result);
 
     return new Response(JSON.stringify(result), {
       status: httpStatus,

@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: joes-pos-pipeline
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py --serve
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: GMAIL_ADDRESS
+        sync: false
+      - key: GMAIL_APP_PASSWORD
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: TOGETHER_API_KEY
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: PIPELINE_WEBHOOK_SECRET
+        sync: false
