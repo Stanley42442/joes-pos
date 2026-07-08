@@ -4,7 +4,6 @@
 -- ============================================================
 
 -- Extensions
-create extension if not exists "uuid-ossp";
 create extension if not exists "pg_cron";   -- needed if you ever want DB-level scheduling
 
 -- ─────────────────────────────────────────────────────────
@@ -13,7 +12,7 @@ create extension if not exists "pg_cron";   -- needed if you ever want DB-level 
 --    in the Supabase dashboard — no code changes needed.
 -- ─────────────────────────────────────────────────────────
 create table public.provider_settings (
-  id                                uuid        default uuid_generate_v4() primary key,
+  id                                uuid        default gen_random_uuid() primary key,
   provider_name                     text        not null unique,   -- 'moniepoint' | 'opay' | 'palmpay'
 
   -- Withdrawal: customer pays ₦X per ₦Y band (e.g. ₦100 per ₦5,000)
@@ -60,7 +59,7 @@ comment on column public.provider_settings.withdrawal_provider_fee_percentage is
 --    One row per physical POS machine.
 -- ─────────────────────────────────────────────────────────
 create table public.terminals (
-  id            uuid  default uuid_generate_v4() primary key,
+  id            uuid  default gen_random_uuid() primary key,
   terminal_id   text  not null unique,          -- matches what the AI extracts from emails
   provider_name text  not null references public.provider_settings(provider_name),
   nickname      text,                            -- e.g. "Shop Front", "Store 2"
@@ -78,7 +77,7 @@ comment on table public.terminals is
 --    Duplicate prevention registry.
 -- ─────────────────────────────────────────────────────────
 create table public.processed_emails (
-  id                  uuid        default uuid_generate_v4() primary key,
+  id                  uuid        default gen_random_uuid() primary key,
 
   -- Primary duplicate key (RFC 2822 Message-ID header)
   message_id          text        unique,
@@ -115,7 +114,7 @@ comment on table public.processed_emails is
 --    Individual POS transactions extracted from emails.
 -- ─────────────────────────────────────────────────────────
 create table public.transactions (
-  id                    uuid  default uuid_generate_v4() primary key,
+  id                    uuid  default gen_random_uuid() primary key,
   processed_email_id    uuid  references public.processed_emails(id) on delete cascade,
 
   -- Identity
@@ -155,7 +154,7 @@ comment on table public.transactions is
 --    after each nightly trigger.
 -- ─────────────────────────────────────────────────────────
 create table public.pipeline_runs (
-  id              uuid        default uuid_generate_v4() primary key,
+  id              uuid        default gen_random_uuid() primary key,
   triggered_at    timestamptz not null default now(),
   status          text        not null check (status in ('success', 'failed', 'timeout')),
   http_status     integer,
