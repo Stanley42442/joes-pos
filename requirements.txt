@@ -1,0 +1,19 @@
+# POS Dashboard — Python dependencies
+# Install locally: pip install -r requirements.txt
+
+# HTTP server (server mode)
+fastapi==0.115.5
+uvicorn[standard]==0.32.1
+
+# Email parsing
+beautifulsoup4==4.12.3
+
+# Attachment parsing
+openpyxl==3.1.5        # Excel (.xlsx / .xls)
+pdfplumber==0.11.4     # PDF
+
+# Supabase client
+supabase==2.10.0
+
+# HTTP client (used in pipeline_architecture.py)
+requests==2.32.3

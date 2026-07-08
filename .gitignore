@@ -1,0 +1,39 @@
+# ── Credentials (NEVER commit these) ────────────────────────────
+.envrc
+*.env
+.env.*
+!.env.example
+!.envrc.example
+
+# ── Python ───────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+.venv/
+venv/
+env/
+pip-log.txt
+
+# ── Logs & temp files ────────────────────────────────────────────
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+
+# ── IDE ──────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ── Supabase local dev ───────────────────────────────────────────
+supabase/.branches/
+supabase/.temp/

@@ -1,0 +1,74 @@
+# ================================================================
+# POS Dashboard — Environment Variables Template
+#
+# SETUP:
+#   cp .envrc.example .envrc
+#   # Fill in all values below
+#   direnv allow
+#
+# SECURITY:
+#   echo ".envrc" >> .gitignore    ← do this before your first commit
+# ================================================================
+
+
+# ── Supabase Personal Access Token ──────────────────────────────
+# From: app.supabase.com → Account → Access Tokens
+# This is the account-level token that lets the CLI authenticate.
+# direnv swaps this automatically when you cd into this folder.
+export SUPABASE_ACCESS_TOKEN="sb_at_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+
+
+# ── Supabase Project ─────────────────────────────────────────────
+# From: app.supabase.com → Project Settings → API
+export SUPABASE_URL="https://YOUR_PROJECT_REF.supabase.co"
+export SUPABASE_PROJECT_REF="YOUR_PROJECT_REF"
+
+# Use the service_role key here (NOT the anon key).
+# The pipeline writes to the DB and bypasses RLS — it needs service_role.
+export SUPABASE_SERVICE_KEY="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.YOUR_SERVICE_ROLE_KEY"
+
+
+# ── Gmail ────────────────────────────────────────────────────────
+# The Gmail account that receives settlement emails.
+# App password: myaccount.google.com → Security → 2FA → App Passwords
+# Enter the 16 chars WITHOUT spaces.
+export GMAIL_ADDRESS="your_pos_gmail@gmail.com"
+export GMAIL_APP_PASSWORD="abcdabcdabcdabcd"
+
+
+# ── AI Providers — at least ONE key is required ──────────────────
+# The pipeline tries them in order: Gemini → Groq → Together AI
+# All three have free tiers. Get at least two for redundancy.
+
+# Google Gemini (recommended primary — generous free tier)
+# From: aistudio.google.com → Get API Key
+export GEMINI_API_KEY=""
+
+# Groq (fastest inference, free tier)
+# From: console.groq.com → API Keys
+export GROQ_API_KEY=""
+
+# Together AI (fallback, free tier, runs Llama 3.2)
+# From: api.together.xyz → Settings → API Keys
+export TOGETHER_API_KEY=""
+
+
+# ── Telegram Admin Alerts ────────────────────────────────────────
+# You receive a message when the pipeline fails completely.
+# Bot token: message @BotFather on Telegram → /newbot
+# Chat ID:   message @userinfobot on Telegram
+export TELEGRAM_BOT_TOKEN=""
+export TELEGRAM_CHAT_ID=""
+
+
+# ── Pipeline Webhook Security ────────────────────────────────────
+# Shared secret between the Supabase Edge Function (caller) and
+# the Railway Python service (receiver). Prevents random internet
+# traffic from triggering your pipeline.
+# Generate with: python3 -c "import secrets; print(secrets.token_hex(32))"
+export PIPELINE_WEBHOOK_SECRET="generate_a_64_char_hex_string_here"
+
+
+# ── Railway Deployment (server mode only) ───────────────────────
+# Railway injects PORT automatically. You do not need to set this locally.
+# export PORT=8000

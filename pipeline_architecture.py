@@ -1,0 +1,327 @@
+"""
+pipeline_architecture.py
+
+The AI extraction orchestrator. Takes a parsed email dict from
+dynamic_email_retriever.py, attempts to extract structured transaction
+JSON using a waterfall of free-tier AI providers, validates the schema,
+and returns clean data ready for Supabase insertion.
+
+Requirements:
+    pip install httpx
+
+Environment variables (set via direnv .envrc):
+    GEMINI_API_KEY       — Google AI Studio (free tier)
+    GROQ_API_KEY         — Groq (free tier, fast Llama inference)
+    TOGETHER_API_KEY     — Together AI (free tier, Llama models)
+    TELEGRAM_BOT_TOKEN   — Optional: for failure alerts to yourself
+    TELEGRAM_CHAT_ID     — Optional: your Telegram user/chat ID
+"""
+
+import json
+import logging
+import os
+import time
+from typing import Optional
+
+import httpx
+
+log = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# AI Provider Registry
+# NOTE: Claude Haiku is NOT listed here — it has no free tier (you get billed).
+# The three providers below all have generous free tiers as of 2025.
+# ---------------------------------------------------------------------------
+AI_PROVIDERS = [
+    {
+        "name":     "Gemini 1.5 Flash",
+        "type":     "gemini",
+        "model":    "gemini-1.5-flash",
+        "env_key":  "GEMINI_API_KEY",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent",
+    },
+    {
+        "name":     "Groq (Llama 3.1 8B)",
+        "type":     "openai_compat",
+        "model":    "llama-3.1-8b-instant",
+        "env_key":  "GROQ_API_KEY",
+        "base_url": "https://api.groq.com/openai/v1/chat/completions",
+    },
+    {
+        "name":     "Together AI (Llama 3.2 11B)",
+        "type":     "openai_compat",
+        "model":    "meta-llama/Llama-3.2-11B-Vision-Instruct-Turbo",
+        "env_key":  "TOGETHER_API_KEY",
+        "base_url": "https://api.together.xyz/v1/chat/completions",
+    },
+]
+
+# ---------------------------------------------------------------------------
+# Schema validation constants
+# ---------------------------------------------------------------------------
+ALLOWED_TYPES = {
+    "WITHDRAWAL", "TRANSFER", "DEPOSIT",
+    "AIRTIME", "DATA",
+    "ELECTRICITY", "NEPA", "TV", "DSTV", "GOTV", "STARTIMES",
+    "BETTING", "BILLS",
+}
+
+REQUIRED_TX_FIELDS = {"type", "amount", "status"}
+
+
+# ---------------------------------------------------------------------------
+# Response cleaner
+# ---------------------------------------------------------------------------
+def clean_ai_response(raw: str) -> str:
+    """
+    Strip markdown code fences that AIs sometimes insert despite instructions.
+    Must be called before json.loads() or it will crash on the backticks.
+    """
+    cleaned = raw.strip()
+    if cleaned.startswith("```json"):
+        cleaned = cleaned[7:]
+    elif cleaned.startswith("```"):
+        cleaned = cleaned[3:]
+    if cleaned.endswith("```"):
+        cleaned = cleaned[:-3]
+    return cleaned.strip()
+
+
+# ---------------------------------------------------------------------------
+# Schema validator
+# ---------------------------------------------------------------------------
+def validate_json(raw_response: str) -> Optional[dict]:
+    """
+    Parse and validate the AI's response against the expected schema.
+
+    Returns the parsed dict on success, None on any validation failure.
+    An empty transactions list is valid (some emails are receipts with no rows).
+    """
+    try:
+        data = json.loads(clean_ai_response(raw_response))
+    except json.JSONDecodeError as exc:
+        log.warning(f"JSON decode failed: {exc}")
+        return None
+
+    # Top-level must be {"transactions": [...]}
+    if not isinstance(data, dict):
+        log.warning("Validation failed: response is not a JSON object.")
+        return None
+
+    if "transactions" not in data:
+        log.warning("Validation failed: missing top-level 'transactions' key.")
+        return None
+
+    if not isinstance(data["transactions"], list):
+        log.warning("Validation failed: 'transactions' is not an array.")
+        return None
+
+    # Validate each transaction object
+    for i, tx in enumerate(data["transactions"]):
+        missing = REQUIRED_TX_FIELDS - set(tx.keys())
+        if missing:
+            log.warning(f"Transaction[{i}] missing fields: {missing}")
+            return None
+
+        if tx.get("type") not in ALLOWED_TYPES:
+            log.warning(f"Transaction[{i}] has unrecognised type: '{tx.get('type')}'")
+            return None
+
+        if not isinstance(tx.get("amount"), (int, float)):
+            log.warning(
+                f"Transaction[{i}] amount is not numeric: '{tx.get('amount')}' "
+                f"(type: {type(tx.get('amount')).__name__})"
+            )
+            return None
+
+    return data
+
+
+# ---------------------------------------------------------------------------
+# API callers
+# ---------------------------------------------------------------------------
+def call_gemini(provider: dict, content: str, system_prompt: str) -> str:
+    """Call the Google Generative Language API (Gemini)."""
+    api_key = os.environ.get(provider["env_key"])
+    if not api_key:
+        raise ValueError(f"Environment variable '{provider['env_key']}' is not set.")
+
+    url     = f"{provider['base_url']}?key={api_key}"
+    payload = {
+        "contents": [
+            {
+                "role":  "user",
+                "parts": [{"text": f"{system_prompt}\n\n---\n\n{content}"}],
+            }
+        ],
+        "generationConfig": {
+            "temperature":      0.0,    # Deterministic extraction, not creative text
+            "responseMimeType": "application/json",
+        },
+    }
+
+    response = httpx.post(url, json=payload, timeout=30)
+    response.raise_for_status()
+    return response.json()["candidates"][0]["content"]["parts"][0]["text"]
+
+
+def call_openai_compat(provider: dict, content: str, system_prompt: str) -> str:
+    """
+    Call any OpenAI-compatible chat endpoint.
+    Works for Groq, Together AI, and others that follow the same contract.
+    """
+    api_key = os.environ.get(provider["env_key"])
+    if not api_key:
+        raise ValueError(f"Environment variable '{provider['env_key']}' is not set.")
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type":  "application/json",
+    }
+    payload = {
+        "model":       provider["model"],
+        "temperature": 0.0,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user",   "content": content},
+        ],
+    }
+
+    response = httpx.post(provider["base_url"], json=payload, headers=headers, timeout=30)
+    response.raise_for_status()
+    return response.json()["choices"][0]["message"]["content"]
+
+
+# ---------------------------------------------------------------------------
+# Admin alert
+# ---------------------------------------------------------------------------
+def send_admin_alert(message: str) -> None:
+    """
+    Notify yourself when the entire AI fallback chain fails.
+
+    Uses Telegram by default — set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID
+    in your .envrc to enable. Falls back to a loud log error if not configured.
+
+    To get your TELEGRAM_CHAT_ID: message @userinfobot on Telegram.
+    """
+    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat_id   = os.environ.get("TELEGRAM_CHAT_ID")
+
+    if bot_token and chat_id:
+        try:
+            httpx.post(
+                f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                json={"chat_id": chat_id, "text": f"[POS Dashboard Alert]\n\n{message}"},
+                timeout=10,
+            )
+            log.info("Admin alert sent via Telegram.")
+        except Exception as exc:
+            log.error(f"Telegram alert failed: {exc}")
+    else:
+        log.error(
+            f"ADMIN ALERT (add TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID to .envrc): {message}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Main fallback orchestrator
+# ---------------------------------------------------------------------------
+def extract_pos_data_with_fallback(email_data: dict, system_prompt: str) -> Optional[dict]:
+    """
+    Attempts to extract structured transaction JSON from a single email's
+    content using a waterfall of free-tier AI providers.
+
+    - Skips any provider whose API key is not set in the environment.
+    - Falls back to the next provider on rate limits (HTTP 429/503) or
+      invalid schema responses.
+    - Sends an admin alert if every provider in the chain fails.
+
+    Args:
+        email_data:    Dict from retrieve_pos_emails() with 'body' and 'attachments'.
+        system_prompt: The POS_EXTRACTION_PROMPT from ai_extraction_prompt.py.
+
+    Returns:
+        Parsed dict with 'transactions' key, or None on total failure.
+    """
+    # Assemble everything the AI needs to see: body + all attachment content
+    content_parts = []
+
+    if email_data.get("body"):
+        content_parts.append(f"[EMAIL BODY]\n{email_data['body']}")
+
+    for attachment in email_data.get("attachments", []):
+        content_parts.append(
+            f"[ATTACHMENT: {attachment['filename']} ({attachment['attachment_type']})]\n"
+            f"{attachment['content_text']}"
+        )
+
+    if not content_parts:
+        log.warning(
+            f"No parsable content in email: '{email_data.get('subject')}' "
+            f"from {email_data.get('sender')}. Skipping AI call."
+        )
+        return None
+
+    full_content = "\n\n".join(content_parts)
+
+    # ── Provider waterfall ────────────────────────────────────────────────
+    for provider in AI_PROVIDERS:
+        if not os.environ.get(provider["env_key"]):
+            log.info(f"Skipping {provider['name']} — {provider['env_key']} not set.")
+            continue
+
+        try:
+            log.info(f"Attempting extraction with {provider['name']}...")
+
+            if provider["type"] == "gemini":
+                raw_response = call_gemini(provider, full_content, system_prompt)
+            else:  # "openai_compat" covers Groq and Together AI
+                raw_response = call_openai_compat(provider, full_content, system_prompt)
+
+            parsed = validate_json(raw_response)
+
+            if parsed is not None:
+                tx_count = len(parsed["transactions"])
+                log.info(
+                    f"Success — {tx_count} transaction(s) extracted by {provider['name']}."
+                )
+                # Tag which model did the work (useful for debugging provider drift)
+                parsed["_meta"] = {
+                    "extracted_by": provider["name"],
+                    "email_subject": email_data.get("subject"),
+                    "email_date":    email_data.get("email_date"),
+                }
+                return parsed
+            else:
+                log.warning(
+                    f"{provider['name']} returned an invalid schema. Falling back."
+                )
+
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status in (429, 503):
+                log.warning(
+                    f"{provider['name']} rate-limited or unavailable (HTTP {status}). Falling back."
+                )
+            else:
+                log.error(f"{provider['name']} HTTP {status}: {exc}")
+
+        except ValueError as exc:
+            # Missing API key — already logged above, just continue
+            log.debug(str(exc))
+
+        except Exception as exc:
+            log.error(f"{provider['name']} unexpected error: {exc}", exc_info=True)
+
+        # Brief pause before hitting the next provider
+        time.sleep(1)
+
+    # ── Total failure ─────────────────────────────────────────────────────
+    send_admin_alert(
+        f"All AI providers failed to parse an email.\n"
+        f"Subject: {email_data.get('subject')}\n"
+        f"Sender:  {email_data.get('sender')}\n"
+        f"Date:    {email_data.get('email_date')} {email_data.get('email_time')}\n\n"
+        f"Check retriever.log for details."
+    )
+    return None
