@@ -179,7 +179,7 @@ def server_mode() -> None:
         version="1.0.0",
     )
 
-    @app.get("/health")
+    @app.api_route("/health", methods=["GET", "HEAD"])
     async def health():
         """Railway liveness probe."""
         return {
