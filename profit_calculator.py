@@ -1,42 +1,30 @@
 """
 profit_calculator.py
 
-Direct Python port of profit_calculator_logic.js.
-
 Calculates profit for every POS transaction type using rates
 the merchant configures in the provider_settings Supabase table.
 No rates are hardcoded — the user owns all values.
 
 ──────────────────────────────────────────────────────────────────
-Expected `settings` dict shape (one row from provider_settings):
+Column names match provider_settings exactly:
 ──────────────────────────────────────────────────────────────────
-{
-    "provider_name": "moniepoint",
+Withdrawals (tiered):
+    withdrawal_customer_charge_per_tier   ₦ charge per tier band
+    withdrawal_tier_step                  ₦ width of one tier band
+    withdrawal_provider_fee_percentage    provider's % of amount (e.g. 0.005 = 0.5%)
+    withdrawal_provider_fee_flat          cap on provider fee (0 = no cap)
 
-    # Withdrawals (tiered)
-    "withdrawal_tier_step":       5000,   # ₦ interval per tier
-    "withdrawal_tier_amount":     100,    # ₦ charge per tier
-    "provider_withdrawal_rate":   0.005,  # provider % e.g. 0.5%
-    "provider_withdrawal_cap":    100,    # max provider fee ₦
-    "provider_withdrawal_min":    10,     # min provider fee ₦
+Transfers / Deposits (flat):
+    transfer_customer_charge / transfer_provider_fee
+    deposit_customer_charge  / deposit_provider_fee
 
-    # Transfers (flat)
-    "transfer_customer_charge":   100,
-    "transfer_provider_fee":      20,
-
-    # Deposits (flat)
-    "deposit_customer_charge":    50,
-    "deposit_provider_fee":       10,
-
-    # VAS — commission from provider, no direct customer charge
-    "airtime_commission_rate":    0.02,
-    "data_commission_rate":       0.02,
-    "electricity_commission_rate": 0.01,
-    "tv_commission_rate":         0.01,
-    "betting_commission_rate":    0.005,
-    "bills_commission_rate":      0.01,
-    "bills_provider_fee":         0,
-}
+VAS (commission from provider — stored as decimals, e.g. 0.005 = 0.5%):
+    airtime_commission_percentage
+    data_commission_percentage
+    electricity_commission_percentage
+    tv_commission_percentage
+    betting_commission_percentage
+    bills_commission_percentage
 """
 
 import logging
@@ -46,7 +34,6 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-# Transaction types the pipeline recognises
 KNOWN_TYPES = {
     "WITHDRAWAL", "TRANSFER", "DEPOSIT",
     "AIRTIME", "DATA", "ELECTRICITY", "TV", "BETTING", "BILLS",
@@ -68,16 +55,19 @@ def _get(settings: dict, key: str, default: float = 0.0) -> float:
     val = settings.get(key)
     if val is None:
         return default
-    return float(val)
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
 
 
 def _calc_withdrawal_customer_charge(
-    amount: float, tier_step: float, tier_amount: float
+    amount: float, tier_step: float, charge_per_tier: float
 ) -> float:
     """
-    Tiered charge: every ₦[tier_step] withdrawn costs ₦[tier_amount].
+    Tiered charge: every ₦[tier_step] withdrawn costs ₦[charge_per_tier].
 
-    Examples (tier_step=5000, tier_amount=100):
+    Examples (tier_step=5000, charge_per_tier=100):
         ₦4,999 → ceil(4999/5000)=1 → ₦100
         ₦5,000 → ceil(5000/5000)=1 → ₦100
         ₦5,001 → ceil(5001/5000)=2 → ₦200
@@ -85,15 +75,20 @@ def _calc_withdrawal_customer_charge(
     if tier_step <= 0:
         return 0.0
     tiers = math.ceil(amount / tier_step)
-    return tiers * tier_amount
+    return tiers * charge_per_tier
 
 
 def _calc_withdrawal_provider_fee(
     amount: float, rate: float, cap: float, minimum: float = 0.0
 ) -> float:
-    """Percentage-based provider fee with floor and ceiling."""
+    """
+    Percentage-based provider fee with optional floor and ceiling.
+    cap=0 means no cap is applied (unlimited).
+    """
     raw = amount * rate
-    return max(minimum, min(raw, cap))
+    if cap > 0:
+        raw = min(raw, cap)
+    return max(minimum, raw)
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -113,6 +108,7 @@ def calculate_transaction_profit(
         profit, calculation_method, error (only on unknown type)
 
     The returned dict maps directly to the transactions table columns.
+    All key names in `settings` must match provider_settings DB columns exactly.
     """
     t = transaction_type.upper().strip()
     customer_charge = 0.0
@@ -123,14 +119,13 @@ def calculate_transaction_profit(
     if t == "WITHDRAWAL":
         customer_charge = _calc_withdrawal_customer_charge(
             amount,
-            _get(settings, "withdrawal_tier_step",   5000),
-            _get(settings, "withdrawal_tier_amount",  100),
+            _get(settings, "withdrawal_tier_step",                5000),
+            _get(settings, "withdrawal_customer_charge_per_tier",  100),
         )
         provider_fee = _calc_withdrawal_provider_fee(
             amount,
-            _get(settings, "provider_withdrawal_rate", 0.005),
-            _get(settings, "provider_withdrawal_cap",  100),
-            _get(settings, "provider_withdrawal_min",  0),
+            _get(settings, "withdrawal_provider_fee_percentage",  0.005),
+            _get(settings, "withdrawal_provider_fee_flat",         0),     # 0 = no cap
         )
         method = "tiered"
 
@@ -148,38 +143,38 @@ def calculate_transaction_profit(
 
     # ── Airtime ──────────────────────────────────────────────────
     elif t == "AIRTIME":
-        customer_charge = amount * _get(settings, "airtime_commission_rate", 0)
+        customer_charge = amount * _get(settings, "airtime_commission_percentage", 0)
         provider_fee    = 0.0
         method          = "commission"
 
     # ── Data bundles ─────────────────────────────────────────────
     elif t == "DATA":
-        customer_charge = amount * _get(settings, "data_commission_rate", 0)
+        customer_charge = amount * _get(settings, "data_commission_percentage", 0)
         provider_fee    = 0.0
         method          = "commission"
 
     # ── Electricity / NEPA / PHCN ────────────────────────────────
     elif t in ("ELECTRICITY", "NEPA"):
-        customer_charge = amount * _get(settings, "electricity_commission_rate", 0)
-        provider_fee    = _get(settings, "bills_provider_fee", 0)
+        customer_charge = amount * _get(settings, "electricity_commission_percentage", 0)
+        provider_fee    = 0.0
         method          = "commission"
 
     # ── Cable TV ─────────────────────────────────────────────────
     elif t in ("TV", "DSTV", "GOTV", "STARTIMES"):
-        customer_charge = amount * _get(settings, "tv_commission_rate", 0)
-        provider_fee    = _get(settings, "bills_provider_fee", 0)
+        customer_charge = amount * _get(settings, "tv_commission_percentage", 0)
+        provider_fee    = 0.0
         method          = "commission"
 
     # ── Betting ──────────────────────────────────────────────────
     elif t == "BETTING":
-        customer_charge = amount * _get(settings, "betting_commission_rate", 0)
-        provider_fee    = _get(settings, "bills_provider_fee", 0)
+        customer_charge = amount * _get(settings, "betting_commission_percentage", 0)
+        provider_fee    = 0.0
         method          = "commission"
 
     # ── Generic bills ────────────────────────────────────────────
     elif t == "BILLS":
-        customer_charge = amount * _get(settings, "bills_commission_rate", 0.01)
-        provider_fee    = _get(settings, "bills_provider_fee", 0)
+        customer_charge = amount * _get(settings, "bills_commission_percentage", 0)
+        provider_fee    = 0.0
         method          = "commission_generic"
 
     # ── Reversals (always zero profit — money goes back) ─────────
@@ -247,15 +242,14 @@ def calculate_daily_summary(
     terminal_summaries: dict[str, dict] = {}
 
     cumulative: dict[str, Any] = {
-        "total_revenue":      0.0,
+        "total_revenue":       0.0,
         "total_provider_fees": 0.0,
-        "total_profit":       0.0,
-        "transaction_count":  0,
-        "by_type":            {},
+        "total_profit":        0.0,
+        "transaction_count":   0,
+        "by_type":             {},
     }
 
     for tx in transactions:
-        # Only count successful transactions
         if tx.get("status", "").upper() not in ("SUCCESSFUL", "SUCCESS"):
             continue
 
@@ -275,18 +269,18 @@ def calculate_daily_summary(
             settings,
         )
 
-        # ── Per-terminal accumulation ─────────────────────────────────
+        # ── Per-terminal accumulation ──────────────────────────────
         terminal_key = tx.get("terminal_id") or provider_key
 
         if terminal_key not in terminal_summaries:
             terminal_summaries[terminal_key] = {
-                "provider":           tx.get("provider", ""),
-                "terminal_id":        tx.get("terminal_id"),
-                "total_revenue":      0.0,
+                "provider":            tx.get("provider", ""),
+                "terminal_id":         tx.get("terminal_id"),
+                "total_revenue":       0.0,
                 "total_provider_fees": 0.0,
-                "total_profit":       0.0,
-                "transaction_count":  0,
-                "by_type":            {},
+                "total_profit":        0.0,
+                "transaction_count":   0,
+                "by_type":             {},
             }
 
         term = terminal_summaries[terminal_key]
@@ -302,7 +296,7 @@ def calculate_daily_summary(
         term["by_type"][tx_type]["total_amount"] += tx.get("amount", 0)
         term["by_type"][tx_type]["total_profit"] += result["profit"]
 
-        # ── Cumulative accumulation ───────────────────────────────────
+        # ── Cumulative accumulation ────────────────────────────────
         cumulative["total_revenue"]       += result["customer_charge"]
         cumulative["total_provider_fees"] += result["provider_fee"]
         cumulative["total_profit"]        += result["profit"]
@@ -314,13 +308,13 @@ def calculate_daily_summary(
         cumulative["by_type"][tx_type]["total_amount"] += tx.get("amount", 0)
         cumulative["by_type"][tx_type]["total_profit"] += result["profit"]
 
-    # ── Round all terminal totals ─────────────────────────────────────
+    # ── Round all terminal totals ──────────────────────────────────
     for term in terminal_summaries.values():
         term["total_revenue"]       = _round(term["total_revenue"])
         term["total_provider_fees"] = _round(term["total_provider_fees"])
         term["total_profit"]        = _round(term["total_profit"])
 
-    # ── Round cumulative totals ───────────────────────────────────────
+    # ── Round cumulative totals ────────────────────────────────────
     cumulative["total_revenue"]       = _round(cumulative["total_revenue"])
     cumulative["total_provider_fees"] = _round(cumulative["total_provider_fees"])
     cumulative["total_profit"]        = _round(cumulative["total_profit"])
