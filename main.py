@@ -5,14 +5,10 @@ POS Dashboard — Pipeline Runner
 Two execution modes:
 
   CLI mode  (local testing, manual runs):
-      python main.py
+      python3 main.py
 
-  Server mode (Railway deployment, called by Supabase Edge Function):
-      python main.py --serve
-
-The nightly schedule is owned by the Supabase Edge Function
-(supabase/functions/pipeline-trigger/index.ts), which POSTs to
-this server's /run endpoint at 11:45 PM every day.
+  Server mode (Render deployment, called by Supabase Edge Function):
+      python3 main.py --serve
 """
 
 import os
@@ -21,7 +17,7 @@ import hmac
 import hashlib
 import logging
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date
 from typing import Optional
 
 # ── Logging ──────────────────────────────────────────────────────
@@ -29,16 +25,13 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
-    handlers=[
-        logging.StreamHandler(sys.stdout),
-    ]
+    handlers=[logging.StreamHandler(sys.stdout)],
 )
 log = logging.getLogger("pos_pipeline")
 
 
 # ── Environment validation ────────────────────────────────────────
 def validate_env() -> list[str]:
-    """Return a list of missing required environment variable names."""
     required = [
         "GMAIL_ADDRESS",
         "GMAIL_APP_PASSWORD",
@@ -46,38 +39,41 @@ def validate_env() -> list[str]:
         "SUPABASE_SERVICE_KEY",
     ]
     ai_keys = ["GEMINI_API_KEY", "GROQ_API_KEY", "TOGETHER_API_KEY"]
-
     missing = [k for k in required if not os.environ.get(k)]
-
     if not any(os.environ.get(k) for k in ai_keys):
         missing.append("(one of GEMINI_API_KEY / GROQ_API_KEY / TOGETHER_API_KEY)")
-
     return missing
 
 
 # ── Core pipeline ─────────────────────────────────────────────────
 def run_pipeline() -> dict:
-    """
-    Fetch new settlement emails → extract transactions via AI →
-    calculate profit → store in Supabase.
-
-    Returns a summary dict that is forwarded as the HTTP response
-    in server mode and logged in CLI mode.
-    """
     from dynamic_email_retriever import retrieve_pos_emails
-    from pipeline_architecture import process_email_batch
+    from pipeline_architecture import extract_pos_data_with_fallback
+    from ai_extraction_prompt import POS_EXTRACTION_PROMPT
+    from profit_calculator import calculate_transaction_profit
+    from supabase import create_client
+
+    supabase = create_client(
+        os.environ["SUPABASE_URL"],
+        os.environ["SUPABASE_SERVICE_KEY"],
+    )
 
     start = datetime.now(timezone.utc)
     log.info("=" * 55)
     log.info("POS Pipeline starting")
     log.info("=" * 55)
 
-    # ── Step 1: Fetch emails ─────────────────────────────────────
+    # ── Step 1: Fetch emails ──────────────────────────────────────
     emails = retrieve_pos_emails(user_id="default_user")
     log.info(f"Step 1 complete — {len(emails)} new settlement email(s) fetched")
 
     if not emails:
         log.info("No new emails. Pipeline exiting early.")
+        _record_pipeline_run(supabase, "success", {
+            "emails_processed": 0,
+            "transactions_saved": 0,
+            "message": "No new settlement emails found",
+        })
         return {
             "status": "ok",
             "emails_processed": 0,
@@ -86,20 +82,113 @@ def run_pipeline() -> dict:
             "message": "No new settlement emails found",
         }
 
-    # ── Step 2: Extract + store ──────────────────────────────────
-    results = process_email_batch(emails)
+    # ── Step 2: Load provider settings once ──────────────────────
+    settings_rows = supabase.table("provider_settings").select("*").execute()
+    settings_by_provider = {
+        row["provider_name"].lower(): row
+        for row in (settings_rows.data or [])
+    }
+
+    # ── Step 3: Process each email ───────────────────────────────
+    total_emails   = 0
+    total_saved    = 0
+    errors         = []
+    ai_used        = None
+
+    for email in emails:
+        try:
+            log.info(f"Processing email: {email.get('subject', 'No subject')}")
+
+            # AI extraction
+            result = extract_pos_data_with_fallback(email, POS_EXTRACTION_PROMPT)
+            if result is None:
+                errors.append(f"AI extraction failed for: {email.get('subject')}")
+                continue
+
+            transactions = result.get("transactions", [])
+            ai_used = result.get("_meta", {}).get("extracted_by", ai_used)
+
+            # Detect provider from email sender
+            provider = _detect_provider(email.get("sender", ""), settings_by_provider)
+
+            # Insert processed_emails row
+            email_row = supabase.table("processed_emails").insert({
+                "message_id":        email["message_id"],
+                "sender_email":      email.get("sender"),
+                "email_date":        email.get("email_date"),
+                "email_time":        email.get("email_time"),
+                "provider":          provider,
+                "subject":           email.get("subject"),
+                "has_attachments":   email.get("has_attachments", False),
+                "transaction_count": len(transactions),
+                "processing_status": "success",
+                "ai_provider_used":  ai_used,
+            }).execute()
+
+            processed_email_id = email_row.data[0]["id"]
+
+            # Get settings for this provider
+            settings = settings_by_provider.get(provider or "")
+
+            saved = 0
+            for tx in transactions:
+                status = tx.get("status", "").upper()
+                if status not in ("SUCCESS", "SUCCESSFUL"):
+                    continue
+
+                if not settings:
+                    log.warning(f"No provider_settings for '{provider}' — skipping profit calc")
+                    profit_data = {
+                        "customer_charge": 0.0,
+                        "provider_fee":    0.0,
+                        "profit":          0.0,
+                        "calculation_method": "unknown",
+                    }
+                else:
+                    profit_data = calculate_transaction_profit(
+                        amount=float(tx.get("amount", 0)),
+                        transaction_type=tx.get("type", "UNKNOWN"),
+                        settings=settings,
+                    )
+
+                supabase.table("transactions").insert({
+                    "processed_email_id":    processed_email_id,
+                    "terminal_id":           tx.get("terminal_id"),
+                    "provider":              provider,
+                    "transaction_type":      tx.get("type", "UNKNOWN"),
+                    "amount":                float(tx.get("amount", 0)),
+                    "status":                "SUCCESSFUL",
+                    "transaction_date":      tx.get("date") or email.get("email_date"),
+                    "transaction_reference": tx.get("reference"),
+                    "customer_charge":       profit_data["customer_charge"],
+                    "provider_fee":          profit_data["provider_fee"],
+                    "profit":                profit_data["profit"],
+                    "calculation_method":    profit_data.get("calculation_method"),
+                    "raw_data":              tx,
+                }).execute()
+
+                saved += 1
+
+            total_saved  += saved
+            total_emails += 1
+            log.info(f"Email processed — {saved} transaction(s) saved")
+
+        except Exception as e:
+            log.exception(f"Error processing email: {email.get('subject')}")
+            errors.append(str(e))
 
     duration = round((datetime.now(timezone.utc) - start).total_seconds(), 2)
-
     summary = {
-        "status": "ok" if not results.get("errors") else "partial",
-        "emails_processed": results.get("emails_processed", 0),
-        "transactions_saved": results.get("transactions_saved", 0),
-        "errors": results.get("errors", []),
-        "ai_provider_used": results.get("ai_provider_used"),
-        "duration_seconds": duration,
-        "completed_at": datetime.now(timezone.utc).isoformat(),
+        "status":              "ok" if not errors else "partial",
+        "emails_processed":    total_emails,
+        "transactions_saved":  total_saved,
+        "errors":              errors,
+        "ai_provider_used":    ai_used,
+        "duration_seconds":    duration,
+        "completed_at":        datetime.now(timezone.utc).isoformat(),
     }
+
+    _record_pipeline_run(supabase, summary["status"], summary)
 
     log.info("=" * 55)
     log.info(f"Pipeline complete — {summary}")
@@ -107,13 +196,32 @@ def run_pipeline() -> dict:
     return summary
 
 
+def _detect_provider(sender_email: str, settings_by_provider: dict) -> Optional[str]:
+    """Guess provider from sender email address."""
+    sender = sender_email.lower()
+    for provider_key in settings_by_provider:
+        if provider_key in sender:
+            return provider_key
+    # Common fallbacks
+    if "moniepoint" in sender: return "moniepoint"
+    if "opay" in sender:       return "opay"
+    if "palmpay" in sender:    return "palmpay"
+    return None
+
+
+def _record_pipeline_run(supabase, status: str, result: dict) -> None:
+    try:
+        supabase.table("pipeline_runs").insert({
+            "status":       status,
+            "triggered_at": datetime.now(timezone.utc).isoformat(),
+            "result":       result,
+        }).execute()
+    except Exception as e:
+        log.warning(f"Could not record pipeline run: {e}")
+
+
 # ── Signature verification ────────────────────────────────────────
 def _verify_signature(body: bytes, header_value: Optional[str]) -> bool:
-    """
-    Verify the HMAC-SHA256 signature sent by the Supabase Edge Function.
-    If PIPELINE_WEBHOOK_SECRET is not set, verification is skipped
-    (useful for local testing, but set the secret in production).
-    """
     secret = os.environ.get("PIPELINE_WEBHOOK_SECRET", "")
     if not secret:
         log.warning("PIPELINE_WEBHOOK_SECRET not set — skipping signature check")
@@ -128,23 +236,16 @@ def _verify_signature(body: bytes, header_value: Optional[str]) -> bool:
 
 # ── CLI mode ──────────────────────────────────────────────────────
 def cli_mode() -> None:
-    """Run the pipeline once and exit. Good for cron or manual runs."""
     missing = validate_env()
     if missing:
         log.error(f"Missing required environment variables: {missing}")
-        log.error("Run: cp .envrc.example .envrc  then fill in values and direnv allow")
         sys.exit(1)
-
     try:
         result = run_pipeline()
         if result.get("errors"):
-            log.warning(
-                f"Pipeline finished with {len(result['errors'])} error(s): "
-                f"{result['errors']}"
-            )
+            log.warning(f"Pipeline finished with errors: {result['errors']}")
             sys.exit(1)
         sys.exit(0)
-
     except Exception:
         log.exception("Pipeline crashed with an unhandled exception")
         sys.exit(2)
@@ -152,20 +253,11 @@ def cli_mode() -> None:
 
 # ── Server mode ───────────────────────────────────────────────────
 def server_mode() -> None:
-    """
-    Start a FastAPI HTTP server.
-    Endpoints:
-      GET  /health  →  liveness probe (Railway uses this)
-      POST /run     →  trigger the pipeline (called by Supabase Edge Function)
-    """
     try:
         from fastapi import FastAPI, Request, HTTPException, Header
         import uvicorn
     except ImportError:
-        log.error(
-            "Server mode requires additional packages.\n"
-            "Run: pip install fastapi uvicorn"
-        )
+        log.error("Run: pip install fastapi uvicorn")
         sys.exit(1)
 
     missing = validate_env()
@@ -173,18 +265,13 @@ def server_mode() -> None:
         log.error(f"Missing required environment variables: {missing}")
         sys.exit(1)
 
-    app = FastAPI(
-        title="POS Pipeline API",
-        description="Nightly settlement email processing pipeline",
-        version="1.0.0",
-    )
+    app = FastAPI(title="POS Pipeline API", version="1.0.0")
 
     @app.api_route("/health", methods=["GET", "HEAD"])
     async def health():
-        """Railway liveness probe."""
         return {
-            "status": "ok",
-            "service": "pos-pipeline",
+            "status":    "ok",
+            "service":   "pos-pipeline",
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -193,26 +280,18 @@ def server_mode() -> None:
         request: Request,
         x_webhook_signature: Optional[str] = Header(None),
     ):
-        """
-        Trigger endpoint called by the Supabase Edge Function cron.
-        Runs the pipeline in a thread pool so the HTTP response is
-        not blocked (Railway has a 30s request timeout on free tier).
-        """
         body = await request.body()
-
         if not _verify_signature(body, x_webhook_signature):
             log.warning("Rejected request with invalid webhook signature")
             raise HTTPException(status_code=401, detail="Invalid signature")
 
         log.info(f"Pipeline triggered via webhook at {datetime.now(timezone.utc).isoformat()}")
-
         loop = asyncio.get_event_loop()
         try:
             result = await loop.run_in_executor(None, run_pipeline)
         except Exception as exc:
-            log.exception("Pipeline raised an unhandled exception during webhook trigger")
+            log.exception("Pipeline raised an unhandled exception")
             raise HTTPException(status_code=500, detail=str(exc)) from exc
-
         return result
 
     port = int(os.environ.get("PORT", 8000))
