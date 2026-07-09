@@ -64,7 +64,7 @@ def run_pipeline() -> dict:
     Returns a summary dict that is forwarded as the HTTP response
     in server mode and logged in CLI mode.
     """
-    from dynamic_email_retriever import fetch_settlement_emails
+    from dynamic_email_retriever import retrieve_pos_emails
     from pipeline_architecture import process_email_batch
 
     start = datetime.now(timezone.utc)
@@ -73,7 +73,7 @@ def run_pipeline() -> dict:
     log.info("=" * 55)
 
     # ── Step 1: Fetch emails ─────────────────────────────────────
-    emails = fetch_settlement_emails()
+    emails = retrieve_pos_emails(user_id="default_user")
     log.info(f"Step 1 complete — {len(emails)} new settlement email(s) fetched")
 
     if not emails:
