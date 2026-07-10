@@ -111,8 +111,11 @@ def run_pipeline() -> dict:
             # Detect provider from email sender
             provider = _detect_provider(email.get("sender", ""), settings_by_provider)
 
-            # Insert processed_emails row
-            email_row = supabase.table("processed_emails").insert({
+            # Update the processed_emails row that was already inserted by
+            # dynamic_email_retriever (mark_email_processed runs before AI).
+            # We INSERT-or-update (upsert) so the pipeline is idempotent even
+            # if this code path is somehow reached without a prior insert.
+            email_row = supabase.table("processed_emails").upsert({
                 "message_id":        email["message_id"],
                 "sender_email":      email.get("sender"),
                 "email_date":        email.get("email_date"),
@@ -123,7 +126,7 @@ def run_pipeline() -> dict:
                 "transaction_count": len(transactions),
                 "processing_status": "success",
                 "ai_provider_used":  ai_used,
-            }).execute()
+            }, on_conflict="message_id").execute()
 
             processed_email_id = email_row.data[0]["id"]
 
