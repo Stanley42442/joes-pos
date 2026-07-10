@@ -352,9 +352,8 @@ def mark_email_processed(message_id: Optional[str], sender_email: str,
     except Exception as exc:
         exc_str = str(exc)
         if "23505" in exc_str or "already exists" in exc_str:
-            # Row already exists — email was seen in a previous run, safe to skip
             log.info(f"Already in processed_emails (previous run) — skipping: {sender_email} | {email_date}")
-            return
+            raise EmailAlreadyProcessed(message_id)
         log.error(f"CRITICAL: Could not mark email as processed. Aborting to prevent duplicate: {exc}")
         raise
 
@@ -459,7 +458,11 @@ def retrieve_pos_emails(user_id: str) -> list[dict]:
 
             # --- CRITICAL: persist the record BEFORE AI parsing ---
             # If the parser crashes, we won't re-process tomorrow.
-            mark_email_processed(message_id, sender_email, email_date, email_time, user_id)
+            try:
+                mark_email_processed(message_id, sender_email, email_date, email_time, user_id)
+            except EmailAlreadyProcessed:
+                log.info(f"Already processed (DB check) — skipping: {sender_email} | {email_date}")
+                continue
 
             # --- Extract content ---
             body_text   = extract_body(msg)
