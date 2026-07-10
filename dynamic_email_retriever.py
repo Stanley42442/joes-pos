@@ -311,8 +311,8 @@ def is_email_processed(message_id: Optional[str], sender_email: str, email_date:
             log.info(f"Duplicate via Message-ID: {message_id}")
             return True
 
-    # Layer 2
-    if sender_email and email_date:
+    # Layer 2 — only when message_id is absent (malformed emails)
+    if not message_id and sender_email and email_date:
         r = (
             supabase.table("processed_emails")
             .select("id")
