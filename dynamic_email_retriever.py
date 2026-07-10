@@ -340,16 +340,21 @@ def mark_email_processed(message_id: Optional[str], sender_email: str,
     same email tomorrow and double-count the transactions.
     """
     try:
-        result = supabase.table("processed_emails").upsert({
+        supabase.table("processed_emails").insert({
             "message_id":   message_id,
             "sender_email": sender_email,
             "email_date":   email_date,    # "YYYY-MM-DD"
             "email_time":   email_time,    # "HH:MM:SS"
             "user_id":      user_id,
             "processed_at": datetime.datetime.utcnow().isoformat(),
-        }, on_conflict="message_id", ignore_duplicates=True).execute()
+        }).execute()
         log.info(f"Marked processed: [{email_date} {email_time}] {sender_email}")
     except Exception as exc:
+        exc_str = str(exc)
+        if "23505" in exc_str or "already exists" in exc_str:
+            # Row already exists — email was seen in a previous run, safe to skip
+            log.info(f"Already in processed_emails (previous run) — skipping: {sender_email} | {email_date}")
+            return
         log.error(f"CRITICAL: Could not mark email as processed. Aborting to prevent duplicate: {exc}")
         raise
 
