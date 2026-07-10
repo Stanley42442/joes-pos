@@ -191,7 +191,6 @@ def main():
             "transaction_reference": tx.get("reference"),
             "customer_charge":       profit_data["customer_charge"],
             "provider_fee":          profit_data["provider_fee"],
-            "profit":                profit_data["profit"],
             "calculation_method":    profit_data.get("calculation_method"),
             "raw_data":              tx,
         }).execute()
