@@ -388,8 +388,9 @@ def retrieve_pos_emails(user_id: str) -> list[dict]:
 
     # Build and execute the IMAP search — targets UNSEEN emails from known senders only.
     # The Message-ID + sender+date checks below are the absolute source of truth for deduplication.
-    from_query     = build_imap_from_query(authorized_senders)
-    search_criteria = f"(UNSEEN {from_query})"
+    from_query  = build_imap_from_query(authorized_senders)
+    today       = datetime.datetime.utcnow().strftime("%d-%b-%Y")  # e.g. "10-Jul-2026"
+    search_criteria = f'(UNSEEN SINCE "{today}" {from_query})'
     log.info(f"IMAP search: {search_criteria}")
 
     status, messages = mail.search(None, search_criteria)
@@ -400,6 +401,9 @@ def retrieve_pos_emails(user_id: str) -> list[dict]:
 
     email_ids = messages[0].split()
     log.info(f"Found {len(email_ids)} candidate email(s).")
+    email_ids = email_ids[:10]  # safety cap — never process more than 10 per run
+    if len(email_ids) == 10:
+        log.info("Safety cap applied — processing first 10 only.")
 
     retrieved = []
 
