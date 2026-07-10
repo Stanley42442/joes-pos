@@ -151,7 +151,7 @@ def run_pipeline() -> dict:
                         settings=settings,
                     )
 
-                supabase.table("transactions").insert({
+                supabase.table("transactions").upsert({
                     "processed_email_id":    processed_email_id,
                     "terminal_id":           tx.get("terminal_id"),
                     "provider":              provider,
@@ -162,10 +162,9 @@ def run_pipeline() -> dict:
                     "transaction_reference": tx.get("reference"),
                     "customer_charge":       profit_data["customer_charge"],
                     "provider_fee":          profit_data["provider_fee"],
-                    "profit":                profit_data["profit"],
                     "calculation_method":    profit_data.get("calculation_method"),
                     "raw_data":              tx,
-                }).execute()
+                }, on_conflict="transaction_reference,transaction_date,provider", ignore_duplicates=True).execute()
 
                 saved += 1
 
@@ -179,7 +178,7 @@ def run_pipeline() -> dict:
 
     duration = round((datetime.now(timezone.utc) - start).total_seconds(), 2)
     summary = {
-        "status":              "ok" if not errors else "partial",
+        "status":              "ok" if not errors else "failed",
         "emails_processed":    total_emails,
         "transactions_saved":  total_saved,
         "errors":              errors,
