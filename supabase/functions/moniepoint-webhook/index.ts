@@ -13,6 +13,11 @@
  *   SUPABASE_URL                — auto-injected by Supabase
  *   SUPABASE_SERVICE_ROLE_KEY   — auto-injected by Supabase
  *
+ * OPTIONAL SECRETS (for testing only — remove before production):
+ *   WEBHOOK_DEV_MODE = "true"   — when set, a request with
+ *                                  moniepoint-webhook-signature: skip
+ *                                  bypasses HMAC verification.
+ *
  * REGISTER IN MONIEPOINT APP:
  *   Developer → Webhooks → New Subscription
  *   URL: https://<your-project-ref>.supabase.co/functions/v1/moniepoint-webhook
@@ -23,21 +28,18 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 const WEBHOOK_SECRET       = Deno.env.get("MONIEPOINT_WEBHOOK_SECRET") ?? "";
 const SUPABASE_URL         = Deno.env.get("SUPABASE_URL") ?? "";
 const SUPABASE_SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+const DEV_MODE             = Deno.env.get("WEBHOOK_DEV_MODE") === "true";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PROFIT CALCULATOR — ported from profit_calculator.py
-// All logic mirrors the Python exactly. No rates are hardcoded;
-// everything comes from the provider_settings row fetched at runtime.
 // ─────────────────────────────────────────────────────────────────────────────
 
 type ProviderSettings = Record<string, number>;
 
-/** Round to 2 decimal places (standard accounting, ROUND_HALF_UP). */
 function round2(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
-/** Safely read a numeric setting from provider_settings, default to 0. */
 function getSetting(settings: ProviderSettings, key: string, fallback = 0): number {
   const val = settings[key];
   if (val === undefined || val === null) return fallback;
@@ -45,30 +47,16 @@ function getSetting(settings: ProviderSettings, key: string, fallback = 0): numb
   return isNaN(n) ? fallback : n;
 }
 
-/**
- * Tiered customer charge for withdrawals.
- * Every ₦[tierStep] withdrawn costs ₦[chargePerTier].
- * Uses ceil so ₦5,001 at a ₦5,000 step = 2 tiers.
- */
 function calcWithdrawalCustomerCharge(
   amount: number,
   tierStep: number,
   chargePerTier: number
 ): number {
   if (tierStep <= 0) return 0;
-  const tiers = Math.ceil(amount / tierStep);
-  return tiers * chargePerTier;
+  return Math.ceil(amount / tierStep) * chargePerTier;
 }
 
-/**
- * Percentage-based provider fee with optional cap.
- * cap=0 means no cap (unlimited).
- */
-function calcWithdrawalProviderFee(
-  amount: number,
-  rate: number,
-  cap: number
-): number {
+function calcWithdrawalProviderFee(amount: number, rate: number, cap: number): number {
   let raw = amount * rate;
   if (cap > 0) raw = Math.min(raw, cap);
   return Math.max(0, raw);
@@ -80,11 +68,6 @@ interface ProfitResult {
   calculation_method: string;
 }
 
-/**
- * Core profit function — mirrors calculate_transaction_profit() in Python.
- * Returns customer_charge, provider_fee, and calculation_method.
- * profit is a generated column in Postgres so we don't need to pass it.
- */
 function calculateProfit(
   amount: number,
   transactionType: string,
@@ -92,26 +75,26 @@ function calculateProfit(
 ): ProfitResult {
   const t = transactionType.toUpperCase().trim();
 
-  // ── Cash Withdrawals (tiered) ─────────────────────────────────
   if (t === "WITHDRAWAL") {
-    const customerCharge = calcWithdrawalCustomerCharge(
-      amount,
-      getSetting(settings, "withdrawal_tier_step",               5000),
-      getSetting(settings, "withdrawal_customer_charge_per_tier", 100),
-    );
-    const providerFee = calcWithdrawalProviderFee(
-      amount,
-      getSetting(settings, "withdrawal_provider_fee_percentage", 0.005),
-      getSetting(settings, "withdrawal_provider_fee_flat",       0),
-    );
     return {
-      customer_charge:    round2(customerCharge),
-      provider_fee:       round2(providerFee),
+      customer_charge: round2(
+        calcWithdrawalCustomerCharge(
+          amount,
+          getSetting(settings, "withdrawal_tier_step",               5000),
+          getSetting(settings, "withdrawal_customer_charge_per_tier", 100),
+        )
+      ),
+      provider_fee: round2(
+        calcWithdrawalProviderFee(
+          amount,
+          getSetting(settings, "withdrawal_provider_fee_percentage", 0.005),
+          getSetting(settings, "withdrawal_provider_fee_flat",       0),
+        )
+      ),
       calculation_method: "tiered",
     };
   }
 
-  // ── Transfers (flat) ──────────────────────────────────────────
   if (t === "TRANSFER") {
     return {
       customer_charge:    round2(getSetting(settings, "transfer_customer_charge", 0)),
@@ -120,7 +103,6 @@ function calculateProfit(
     };
   }
 
-  // ── Deposits (flat) ───────────────────────────────────────────
   if (t === "DEPOSIT") {
     return {
       customer_charge:    round2(getSetting(settings, "deposit_customer_charge", 0)),
@@ -129,7 +111,6 @@ function calculateProfit(
     };
   }
 
-  // ── VAS — commission earned from provider (no provider_fee) ───
   const vasMap: Record<string, string> = {
     AIRTIME:     "airtime_commission_percentage",
     DATA:        "data_commission_percentage",
@@ -147,33 +128,30 @@ function calculateProfit(
     };
   }
 
-  // ── Reversals (always zero) ───────────────────────────────────
   if (t === "REVERSAL") {
     return { customer_charge: 0, provider_fee: 0, calculation_method: "reversal" };
   }
 
-  // ── Unknown ───────────────────────────────────────────────────
   return { customer_charge: 0, provider_fee: 0, calculation_method: "unknown" };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// MONIEPOINT EVENT TYPE → transactions.transaction_type
-// Must match the CHECK constraint in 001_initial_schema.sql
+// EVENT TYPE MAP
 // ─────────────────────────────────────────────────────────────────────────────
+
 const EVENT_TYPE_MAP: Record<string, string> = {
-  V1_POS_WITHDRAWAL_TRANSACTION:     "WITHDRAWAL",
-  V1_POS_PURCHASE_TRANSACTION:       "WITHDRAWAL",  // card purchase = withdrawal for Joe
-  V1_POS_CARD_TRANSFER_TRANSACTION:  "TRANSFER",
-  V1_POS_TRANSFER_TRANSACTION:       "TRANSFER",
-  V1_TRANSFER_TRANSACTION:           "TRANSFER",
-  V1_POS_COLLECTION_TRANSACTION:     "DEPOSIT",
-  V1_POS_PAY_CODE_TRANSACTION:       "DEPOSIT",
-  V1_POS_BILL_PAYMENT_TRANSACTION:   "BILLS",
-  V1_POS_AIRTIME_TRANSACTION:        "AIRTIME",
-  V1_POS_BOOM_TRANSACTION:           "UNKNOWN",
+  V1_POS_WITHDRAWAL_TRANSACTION:    "WITHDRAWAL",
+  V1_POS_PURCHASE_TRANSACTION:      "WITHDRAWAL",
+  V1_POS_CARD_TRANSFER_TRANSACTION: "TRANSFER",
+  V1_POS_TRANSFER_TRANSACTION:      "TRANSFER",
+  V1_TRANSFER_TRANSACTION:          "TRANSFER",
+  V1_POS_COLLECTION_TRANSACTION:    "DEPOSIT",
+  V1_POS_PAY_CODE_TRANSACTION:      "DEPOSIT",
+  V1_POS_BILL_PAYMENT_TRANSACTION:  "BILLS",
+  V1_POS_AIRTIME_TRANSACTION:       "AIRTIME",
+  V1_POS_BOOM_TRANSACTION:          "UNKNOWN",
 };
 
-// "00" = Approved per Moniepoint docs; everything else is failed/pending
 function mapStatus(responseCode: string): string {
   return responseCode === "00" ? "SUCCESSFUL" : "FAILED";
 }
@@ -183,6 +161,7 @@ function mapStatus(responseCode: string): string {
 // Moniepoint: HMAC-SHA256( webhookId + "__" + timestamp + "__" + rawBody )
 // then Base64-encodes the result.
 // ─────────────────────────────────────────────────────────────────────────────
+
 async function isSignatureValid(
   webhookId: string,
   timestamp: string,
@@ -213,6 +192,7 @@ async function isSignatureValid(
 // ─────────────────────────────────────────────────────────────────────────────
 // MAIN HANDLER
 // ─────────────────────────────────────────────────────────────────────────────
+
 Deno.serve(async (req: Request) => {
   if (req.method !== "POST") {
     return new Response(JSON.stringify({ error: "Method not allowed" }), {
@@ -221,22 +201,24 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  // ── Headers ───────────────────────────────────────────────────
   const webhookId = req.headers.get("moniepoint-webhook-id") ?? "";
   const timestamp = req.headers.get("moniepoint-webhook-timestamp") ?? "";
   const signature = req.headers.get("moniepoint-webhook-signature") ?? "";
 
-  // ── Raw body (must read before any other body access) ─────────
   const rawBody = await req.text();
 
-  // ── Verify signature ──────────────────────────────────────────
-  const valid = await isSignatureValid(webhookId, timestamp, rawBody, signature, WEBHOOK_SECRET);
-  if (!valid) {
-    console.error("Invalid webhook signature — rejecting");
-    return new Response(JSON.stringify({ error: "Invalid signature" }), {
-      status: 401,
-      headers: { "Content-Type": "application/json" },
-    });
+  // ── Signature check — with optional dev bypass ─────────────────
+  if (DEV_MODE && signature === "skip") {
+    console.warn("⚠️  DEV_MODE: signature verification bypassed — do not use in production");
+  } else {
+    const valid = await isSignatureValid(webhookId, timestamp, rawBody, signature, WEBHOOK_SECRET);
+    if (!valid) {
+      console.error("Invalid webhook signature — rejecting");
+      return new Response(JSON.stringify({ error: "Invalid signature" }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
   }
 
   // ── Parse payload ─────────────────────────────────────────────
@@ -277,17 +259,11 @@ Deno.serve(async (req: Request) => {
     }
   }
 
-  // ── Only process SUCCESSFUL transactions ──────────────────────
-  const responseCode = (data.responseCode as string) ?? "";
-  const status       = mapStatus(responseCode);
-
-  // Still insert FAILED ones for audit — but skip profit calc
+  const responseCode    = (data.responseCode as string) ?? "";
+  const status          = mapStatus(responseCode);
   const transactionType = EVENT_TYPE_MAP[eventType] ?? "UNKNOWN";
+  const amountNaira     = ((data.amount as number) ?? 0) / 100;
 
-  // ── Amount: kobo → naira ──────────────────────────────────────
-  const amountNaira = ((data.amount as number) ?? 0) / 100;
-
-  // ── Transaction date from ISO timestamp ───────────────────────
   const transactionTime = (data.transactionTime as string) ?? "";
   const transactionDate = transactionTime
     ? transactionTime.split("T")[0]
@@ -295,7 +271,7 @@ Deno.serve(async (req: Request) => {
 
   const terminalSerial = (data.terminalSerial as string) ?? null;
 
-  // ── Fetch provider_settings for Moniepoint ────────────────────
+  // ── Fetch provider_settings for profit calculation ─────────────
   let profitResult: ProfitResult = {
     customer_charge:    0,
     provider_fee:       0,
@@ -317,7 +293,7 @@ Deno.serve(async (req: Request) => {
     }
   }
 
-  // ── Insert transaction ────────────────────────────────────────
+  // ── Insert ────────────────────────────────────────────────────
   const { error: insertError } = await supabase.from("transactions").insert({
     processed_email_id:    null,
     terminal_id:           terminalSerial,
@@ -331,17 +307,11 @@ Deno.serve(async (req: Request) => {
     customer_charge:       profitResult.customer_charge,
     provider_fee:          profitResult.provider_fee,
     calculation_method:    profitResult.calculation_method,
-    raw_data: {
-      eventId,
-      eventType,
-      webhookId,
-      ...data,
-    },
+    raw_data: { eventId, eventType, webhookId, ...data },
   });
 
   if (insertError) {
     console.error("Insert failed:", insertError.message);
-    // Non-200 so Moniepoint retries
     return new Response(JSON.stringify({ error: insertError.message }), {
       status: 500,
       headers: { "Content-Type": "application/json" },
@@ -350,8 +320,7 @@ Deno.serve(async (req: Request) => {
 
   console.log(
     `Saved: ${transactionReference} | ${transactionType} | ` +
-    `₦${amountNaira} | charge: ₦${profitResult.customer_charge} | ` +
-    `fee: ₦${profitResult.provider_fee}`
+    `₦${amountNaira} | charge: ₦${profitResult.customer_charge} | fee: ₦${profitResult.provider_fee}`
   );
 
   return new Response(
