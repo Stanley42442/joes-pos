@@ -390,7 +390,7 @@ def retrieve_pos_emails(user_id: str) -> list[dict]:
     # The Message-ID + sender+date checks below are the absolute source of truth for deduplication.
     from_query  = build_imap_from_query(authorized_senders)
     today       = datetime.datetime.utcnow().strftime("%d-%b-%Y")  # e.g. "10-Jul-2026"
-    search_criteria = f'(UNSEEN SINCE "{today}" {from_query})'
+    search_criteria = f'(SINCE "{today}" {from_query})'
     log.info(f"IMAP search: {search_criteria}")
 
     status, messages = mail.search(None, search_criteria)
