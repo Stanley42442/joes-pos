@@ -91,6 +91,8 @@ ATTACHMENT_MIME_MAP = {
     "application/csv":                                                "csv",
     "application/vnd.ms-excel":                                       "excel",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "excel",
+    # OPay sends .xlsx files with this MIME type — openpyxl reads zip natively
+    "application/zip":                                                "excel",
     "application/pdf":                                                "pdf",
 }
 
@@ -218,8 +220,8 @@ def extract_attachments(msg) -> list[dict]:
                 "filename":        filename,
                 "attachment_type": attachment_type,
                 "content_text":    content_text,
-                # raw_bytes preserved for Excel and PDF so the OPay statement
-                # parser can re-parse with full fidelity (no text-conversion loss)
+                # raw_bytes preserved so the OPay statement parser can re-parse
+                # with full fidelity (openpyxl/pdfplumber directly from bytes)
                 "raw_bytes":       file_bytes if attachment_type in ("excel", "pdf") else None,
             }
             results.append(attachment_record)
