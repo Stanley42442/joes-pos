@@ -38,7 +38,7 @@ AI_PROVIDERS = [
         "type":     "gemini",
         "model":    "gemini-3.1-flash-lite",
         "env_key":  "GEMINI_API_KEY",
-        "base_url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
+        "base_url": "https://generativelanguage.googleapis.com/v1/models/gemini-3.1-flash-lite:generateContent",
     },
     {
         "name":     "Groq (Llama 3.1 8B)",
