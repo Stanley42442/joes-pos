@@ -34,7 +34,7 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 AI_PROVIDERS = [
     {
-        "name":     "Gemini 1.5 Flash",
+        "name":     "Gemini 3.1 Flash Lite",
         "type":     "gemini",
         "model":    "gemini-3.1-flash-lite",
         "env_key":  "GEMINI_API_KEY",
