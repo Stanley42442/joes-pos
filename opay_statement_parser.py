@@ -132,84 +132,98 @@ def parse_opay_excel(file_bytes: bytes) -> list[dict]:
         log.warning(f"OPay Excel: failed to open workbook: {exc}")
         return []
 
-    ws = wb.active
-    all_rows = list(ws.iter_rows(values_only=True))
+    def _parse_sheet(ws) -> list[dict]:
+        """Parse one worksheet and return transactions found in it."""
+        all_rows = list(ws.iter_rows(values_only=True))
 
-    # Locate header row
-    header_row_idx = None
-    for i, row in enumerate(all_rows):
-        row_str = " ".join(str(c) for c in row if c is not None).lower()
-        if "trans. date" in row_str or "transaction date" in row_str:
-            header_row_idx = i
-            break
+        # Locate header row
+        header_row_idx = None
+        for i, row in enumerate(all_rows):
+            row_str = " ".join(str(c) for c in row if c is not None).lower()
+            if "trans. date" in row_str or "transaction date" in row_str:
+                header_row_idx = i
+                break
 
-    if header_row_idx is None:
-        log.warning("OPay Excel: could not locate header row")
-        return []
+        if header_row_idx is None:
+            return []  # sheet has no recognisable header — skip silently
 
-    headers = [str(c).strip().lower() if c else "" for c in all_rows[header_row_idx]]
-    col = {h: i for i, h in enumerate(headers)}
+        headers = [str(c).strip().lower() if c else "" for c in all_rows[header_row_idx]]
+        col = {h: i for i, h in enumerate(headers)}
 
-    def get_col(*names):
-        for name in names:
-            if name in col:
-                return col[name]
-        return None
+        def get_col(*names):
+            for name in names:
+                if name in col:
+                    return col[name]
+            return None
 
-    idx_date   = get_col("trans. date", "transaction date", "trans date")
-    idx_desc   = get_col("description", "narration", "transaction description")
-    idx_debit  = get_col("debit(₦)", "debit", "debit(ngn)", "debit amount")
-    idx_credit = get_col("credit(₦)", "credit", "credit(ngn)", "credit amount")
-    idx_ref    = get_col("transaction reference", "reference", "txn ref", "txn id")
+        idx_date   = get_col("trans. date", "transaction date", "trans date")
+        idx_desc   = get_col("description", "narration", "transaction description")
+        idx_debit  = get_col("debit(₦)", "debit", "debit(ngn)", "debit amount")
+        idx_credit = get_col("credit(₦)", "credit", "credit(ngn)", "credit amount")
+        idx_ref    = get_col("transaction reference", "reference", "txn ref", "txn id")
 
-    if None in (idx_date, idx_desc):
-        log.warning("OPay Excel: missing required columns")
-        return []
+        if None in (idx_date, idx_desc):
+            return []
 
-    transactions = []
-    for row in all_rows[header_row_idx + 1:]:
-        if all(c is None or str(c).strip() == "" for c in row):
-            continue
+        rows_out = []
+        for row in all_rows[header_row_idx + 1:]:
+            if all(c is None or str(c).strip() == "" for c in row):
+                continue
 
-        description  = str(row[idx_desc]).strip() if row[idx_desc] else ""
-        if not description:
-            continue
+            description = str(row[idx_desc]).strip() if row[idx_desc] else ""
+            if not description:
+                continue
 
-        date_str, time_str = _parse_date_excel(row[idx_date] if idx_date is not None else None)
-        debit_val   = _parse_amount_excel(row[idx_debit]  if idx_debit  is not None else None)
-        credit_val  = _parse_amount_excel(row[idx_credit] if idx_credit is not None else None)
-        reference   = str(row[idx_ref]).strip() if (idx_ref is not None and row[idx_ref]) else None
+            date_str, time_str = _parse_date_excel(row[idx_date] if idx_date is not None else None)
+            debit_val   = _parse_amount_excel(row[idx_debit]  if idx_debit  is not None else None)
+            credit_val  = _parse_amount_excel(row[idx_credit] if idx_credit is not None else None)
+            reference   = str(row[idx_ref]).strip() if (idx_ref is not None and row[idx_ref]) else None
 
-        if credit_val is not None and debit_val is None:
-            amount, direction = credit_val, "CREDIT"
-        elif debit_val is not None and credit_val is None:
-            amount, direction = debit_val, "DEBIT"
-        elif debit_val is not None and credit_val is not None:
-            amount    = max(debit_val, credit_val)
-            direction = "DEBIT" if debit_val >= credit_val else "CREDIT"
-        else:
-            continue
+            if credit_val is not None and debit_val is None:
+                amount, direction = credit_val, "CREDIT"
+            elif debit_val is not None and credit_val is None:
+                amount, direction = debit_val, "DEBIT"
+            elif debit_val is not None and credit_val is not None:
+                amount    = max(debit_val, credit_val)
+                direction = "DEBIT" if debit_val >= credit_val else "CREDIT"
+            else:
+                continue
 
-        category, desc_direction = _classify(description)
-        # Debit/credit column is ground truth for direction; only override for
-        # known interest/investment entries where the column can be ambiguous.
-        if desc_direction == "CREDIT" and category == "DEPOSIT":
-            direction = "CREDIT"
+            category, desc_direction = _classify(description)
+            if desc_direction == "CREDIT" and category == "DEPOSIT":
+                direction = "CREDIT"
 
-        transactions.append({
-            "type":        category,
-            "direction":   direction,
-            "amount":      amount,
-            "status":      "SUCCESS",
-            "provider":    "OPay",
-            "terminal_id": None,
-            "reference":   reference,
-            "date":        date_str,
-            "time":        time_str,
-            "description": description,
-        })
+            rows_out.append({
+                "type":        category,
+                "direction":   direction,
+                "amount":      amount,
+                "status":      "SUCCESS",
+                "provider":    "OPay",
+                "terminal_id": None,
+                "reference":   reference,
+                "date":        date_str,
+                "time":        time_str,
+                "description": description,
+            })
+        return rows_out
 
-    log.info(f"OPay Excel parser: extracted {len(transactions)} transactions")
+    # Parse every sheet and combine — the workbook has a "Wallet Account
+    # Transactions" sheet and a "Savings Account Transactions" sheet.
+    # Previously wb.active only read one of them.
+    transactions: list[dict] = []
+    seen_refs: set = set()
+    for sheet_name in wb.sheetnames:
+        sheet_txns = _parse_sheet(wb[sheet_name])
+        for tx in sheet_txns:
+            # Deduplicate within the workbook by reference+date
+            dedup_key = (tx.get("reference"), tx.get("date"))
+            if dedup_key in seen_refs:
+                continue
+            seen_refs.add(dedup_key)
+            transactions.append(tx)
+        log.info(f"OPay Excel: sheet '{sheet_name}' → {len(sheet_txns)} rows")
+
+    log.info(f"OPay Excel parser: extracted {len(transactions)} transactions (all sheets)")
     return transactions
 
 
