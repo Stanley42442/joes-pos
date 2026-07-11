@@ -126,9 +126,7 @@ def run_pipeline(
             log.info(f"Processing email: {subject}")
 
             # ── Route: OPay statement email → dedicated parser (no AI) ──
-            # Match on sender + attachment type, not subject — OPay sends
-            # the PDF report with varying subjects (or no subject at all).
-            if "opay" in sender.lower() and \
+            if is_opay_statement_email(sender, subject) and \
                has_opay_statement_attachment(email_item.get("attachments", [])):
                 transactions = parse_opay_statement(email_item.get("attachments", []))
                 if not transactions:
@@ -375,6 +373,114 @@ def server_mode() -> None:
             log.exception("Pipeline raised an unhandled exception")
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         return result
+
+
+    # ── Moniepoint real-time webhook ─────────────────────────────────────────
+    # Register https://joes-pos.onrender.com/moniepoint/webhook in your
+    # Moniepoint dashboard (Settings → Notifications → Webhook URL).
+    # Store your Moniepoint webhook secret as MONIEPOINT_WEBHOOK_SECRET in Render.
+    @app.post("/moniepoint/webhook")
+    async def moniepoint_webhook(request: Request):
+        import json as _json, hashlib, hmac as _hmac
+
+        body = await request.body()
+        log.info(f"Moniepoint webhook received — {len(body)} bytes")
+
+        # Signature verification
+        mp_secret = os.environ.get("MONIEPOINT_WEBHOOK_SECRET", "")
+        if mp_secret:
+            sig_header = request.headers.get("x-moniepoint-signature", "")
+            expected   = _hmac.new(mp_secret.encode(), body, hashlib.sha256).hexdigest()
+            if not _hmac.compare_digest(sig_header, expected):
+                log.warning("Moniepoint webhook: invalid signature — rejected")
+                raise HTTPException(status_code=401, detail="Invalid signature")
+        else:
+            log.warning("MONIEPOINT_WEBHOOK_SECRET not set — skipping sig check")
+
+        try:
+            payload = _json.loads(body)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON")
+
+        log.info(f"Moniepoint raw payload: {_json.dumps(payload)}")
+
+        # Moniepoint wraps in a "data" key; handle both flat and nested shapes
+        data = payload.get("data", payload)
+
+        # Field mapping — covers known Moniepoint field name variants
+        raw_ref    = (data.get("transactionReference") or data.get("reference")
+                      or data.get("rrn") or data.get("id", ""))
+        raw_amt    = float(data.get("amount") or data.get("transactionAmount") or 0)
+        raw_status = (data.get("status") or data.get("responseCode") or "").upper()
+        terminal   = (data.get("terminalId") or data.get("terminal_id")
+                      or data.get("posTerminalId") or "")
+        raw_type   = (data.get("transactionType") or data.get("type")
+                      or data.get("channel") or "UNKNOWN").upper()
+        raw_date   = (data.get("dateTime") or data.get("transactionDate")
+                      or data.get("createdAt")
+                      or datetime.now(timezone.utc).isoformat())
+
+        status_ok = raw_status in ("SUCCESSFUL", "SUCCESS", "00", "APPROVED")
+
+        TYPE_MAP = {
+            "CARD": "WITHDRAWAL", "POS": "WITHDRAWAL",
+            "CASH_WITHDRAWAL": "WITHDRAWAL", "WITHDRAWAL": "WITHDRAWAL",
+            "TRANSFER": "TRANSFER", "FUND_TRANSFER": "TRANSFER",
+            "DEPOSIT": "DEPOSIT", "CASH_DEPOSIT": "DEPOSIT",
+            "AIRTIME": "AIRTIME", "DATA": "DATA",
+            "ELECTRICITY": "ELECTRICITY", "TV": "TV",
+            "BETTING": "BETTING", "BILLS": "BILLS",
+        }
+        tx_type = TYPE_MAP.get(raw_type, "UNKNOWN")
+
+        try:
+            tx_date = str(raw_date)[:10]
+            datetime.strptime(tx_date, "%Y-%m-%d")
+        except Exception:
+            tx_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+        # Profit calculation
+        from supabase import create_client as _create_client
+        _supabase = _create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"])
+        settings_rows = _supabase.table("provider_settings").select("*").execute()
+        settings_by_prov = {r["provider"]: r for r in (settings_rows.data or [])}
+        settings = settings_by_prov.get("moniepoint") or settings_by_prov.get("")
+
+        if settings and status_ok:
+            profit_data = calculate_transaction_profit(
+                amount=raw_amt, transaction_type=tx_type, settings=settings,
+            )
+        else:
+            profit_data = {"customer_charge": 0.0, "provider_fee": 0.0,
+                           "profit": 0.0, "calculation_method": "unknown"}
+
+        row = {
+            "processed_email_id":    None,
+            "terminal_id":           terminal or None,
+            "provider":              "moniepoint",
+            "transaction_type":      tx_type,
+            "direction":             "DEBIT" if tx_type in ("WITHDRAWAL", "TRANSFER") else "CREDIT",
+            "amount":                raw_amt,
+            "status":                "SUCCESSFUL" if status_ok else raw_status,
+            "transaction_date":      tx_date,
+            "transaction_reference": raw_ref or None,
+            "customer_charge":       profit_data["customer_charge"],
+            "provider_fee":          profit_data["provider_fee"],
+            "calculation_method":    profit_data.get("calculation_method"),
+            "raw_data":              payload,
+        }
+
+        result = _supabase.table("transactions").upsert(
+            row,
+            on_conflict="transaction_reference,transaction_date,provider",
+            ignore_duplicates=True,
+        ).execute()
+
+        log.info(
+            f"Moniepoint tx saved — ref={raw_ref} type={tx_type} "
+            f"amount={raw_amt} status={raw_status} profit={profit_data.get('profit', 0)}"
+        )
+        return {"status": "ok", "reference": raw_ref, "saved": bool(result.data)}
 
     port = int(os.environ.get("PORT", 8000))
     log.info(f"Starting POS pipeline server on port {port}")
