@@ -125,7 +125,7 @@ def run_pipeline(
             sender  = email_item.get("sender", "")
             log.info(f"Processing email: {subject}")
 
-            # ── Route: OPay statement email → dedicated parser (no AI needed) ──
+            # ── Route: OPay statement email → dedicated parser (no AI) ──
             if is_opay_statement_email(sender, subject) and \
                has_opay_statement_attachment(email_item.get("attachments", [])):
                 transactions = parse_opay_statement(email_item.get("attachments", []))
@@ -166,6 +166,8 @@ def run_pipeline(
             settings = settings_by_provider.get(provider or "")
 
             saved = 0
+            rows_to_insert = []
+
             for tx in transactions:
                 status = tx.get("status", "").upper()
                 if status not in ("SUCCESS", "SUCCESSFUL"):
@@ -174,9 +176,9 @@ def run_pipeline(
                 if not settings:
                     log.warning(f"No provider_settings for '{provider}' — skipping profit calc")
                     profit_data = {
-                        "customer_charge": 0.0,
-                        "provider_fee":    0.0,
-                        "profit":          0.0,
+                        "customer_charge":    0.0,
+                        "provider_fee":       0.0,
+                        "profit":             0.0,
                         "calculation_method": "unknown",
                     }
                 else:
@@ -186,15 +188,14 @@ def run_pipeline(
                         settings=settings,
                     )
 
-                # Normalise direction value from AI output
                 direction_raw = tx.get("direction")
                 direction = None
                 if isinstance(direction_raw, str):
-                    direction_upper = direction_raw.strip().upper()
-                    if direction_upper in ("DEBIT", "CREDIT"):
-                        direction = direction_upper
+                    d = direction_raw.strip().upper()
+                    if d in ("DEBIT", "CREDIT"):
+                        direction = d
 
-                supabase.table("transactions").upsert({
+                rows_to_insert.append({
                     "processed_email_id":    processed_email_id,
                     "terminal_id":           tx.get("terminal_id"),
                     "provider":              provider,
@@ -208,14 +209,28 @@ def run_pipeline(
                     "provider_fee":          profit_data["provider_fee"],
                     "calculation_method":    profit_data.get("calculation_method"),
                     "raw_data":              tx,
-                }, on_conflict="transaction_reference,transaction_date,provider", ignore_duplicates=True).execute()
+                })
 
-                saved += 1
+            # ── Single batched upsert — one HTTP round-trip for all rows ──
+            # Supabase PostgREST accepts arrays; chunk at 500 rows to stay
+            # within request-size limits for very large statement imports.
+            CHUNK = 500
+            for i in range(0, len(rows_to_insert), CHUNK):
+                chunk = rows_to_insert[i:i + CHUNK]
+                supabase.table("transactions").upsert(
+                    chunk,
+                    on_conflict="transaction_reference,transaction_date,provider",
+                    ignore_duplicates=True,
+                ).execute()
+                saved += len(chunk)
+                log.info(f"  Batch upsert {i + 1}–{i + len(chunk)} of {len(rows_to_insert)}: ok")
 
             total_saved  += saved
             total_emails += 1
             log.info(f"Email processed — {saved} transaction(s) saved")
-            time.sleep(3)  # Avoid Groq rate limits on rapid-fire requests
+            # Only sleep for AI-processed emails (rate-limit guard for Groq/Gemini)
+            if ai_used:
+                time.sleep(3)
 
         except Exception as e:
             log.exception(f"Error processing email: {email_item.get('subject')}")
