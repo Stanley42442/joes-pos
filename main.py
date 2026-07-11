@@ -66,6 +66,7 @@ def run_pipeline(
     from pipeline_architecture import extract_pos_data_with_fallback
     from ai_extraction_prompt import POS_EXTRACTION_PROMPT
     from profit_calculator import calculate_transaction_profit
+    from opay_statement_parser import is_opay_statement_email, has_opay_statement_attachment, parse_opay_statement
     from supabase import create_client
 
     supabase = create_client(
@@ -120,16 +121,27 @@ def run_pipeline(
 
     for email_item in emails:
         try:
-            log.info(f"Processing email: {email_item.get('subject', 'No subject')}")
+            subject = email_item.get("subject", "No subject")
+            sender  = email_item.get("sender", "")
+            log.info(f"Processing email: {subject}")
 
-            # AI extraction
-            result = extract_pos_data_with_fallback(email_item, POS_EXTRACTION_PROMPT)
-            if result is None:
-                errors.append(f"AI extraction failed for: {email_item.get('subject')}")
-                continue
+            # ── Route: OPay statement email → dedicated parser (no AI needed) ──
+            if is_opay_statement_email(sender, subject) and \
+               has_opay_statement_attachment(email_item.get("attachments", [])):
+                transactions = parse_opay_statement(email_item.get("attachments", []))
+                if not transactions:
+                    errors.append(f"OPay statement parser returned 0 transactions: {subject}")
+                    continue
+                log.info(f"OPay statement parser: {len(transactions)} transactions (no AI used)")
 
-            transactions = result.get("transactions", [])
-            ai_used = result.get("_meta", {}).get("extracted_by", ai_used)
+            # ── Route: all other emails → AI extraction ──
+            else:
+                result = extract_pos_data_with_fallback(email_item, POS_EXTRACTION_PROMPT)
+                if result is None:
+                    errors.append(f"AI extraction failed for: {subject}")
+                    continue
+                transactions = result.get("transactions", [])
+                ai_used = result.get("_meta", {}).get("extracted_by", ai_used)
 
             # Detect provider from email sender
             provider = _detect_provider(email_item.get("sender", ""), settings_by_provider)

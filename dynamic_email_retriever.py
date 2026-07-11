@@ -214,11 +214,15 @@ def extract_attachments(msg) -> list[dict]:
 
         if content_text:
             log.info(f"Extracted {attachment_type} attachment: {filename}")
-            results.append({
+            attachment_record = {
                 "filename":        filename,
                 "attachment_type": attachment_type,
                 "content_text":    content_text,
-            })
+                # raw_bytes preserved for Excel and PDF so the OPay statement
+                # parser can re-parse with full fidelity (no text-conversion loss)
+                "raw_bytes":       file_bytes if attachment_type in ("excel", "pdf") else None,
+            }
+            results.append(attachment_record)
         else:
             log.warning(f"Attachment extracted but yielded no parsable text: {filename}")
 
