@@ -47,7 +47,10 @@ def validate_env() -> list[str]:
 
 
 # ── Core pipeline ─────────────────────────────────────────────────
-def run_pipeline(since_date: Optional[str] = None) -> dict:
+def run_pipeline(
+    since_date: Optional[str] = None,
+    debug_html: bool = False,
+) -> dict:
     """
     Run the full email → AI → DB pipeline.
 
@@ -55,6 +58,9 @@ def run_pipeline(since_date: Optional[str] = None) -> dict:
         since_date: Optional ISO date string "YYYY-MM-DD". When provided the
                     IMAP search fetches emails from that date onwards, enabling
                     backfilling of historical data. Defaults to today.
+        debug_html: When True, the raw HTML of each email body is logged so you
+                    can inspect the structure and build rule-based parsers.
+                    Only use for a single short debug run — output is verbose.
     """
     from dynamic_email_retriever import retrieve_pos_emails
     from pipeline_architecture import extract_pos_data_with_fallback
@@ -72,10 +78,16 @@ def run_pipeline(since_date: Optional[str] = None) -> dict:
     log.info("POS Pipeline starting")
     if since_date:
         log.info(f"Backfill mode — fetching emails since {since_date}")
+    if debug_html:
+        log.info("DEBUG HTML mode enabled — raw email HTML will be logged")
     log.info("=" * 55)
 
     # ── Step 1: Fetch emails ──────────────────────────────────────
-    emails = retrieve_pos_emails(user_id="default_user", since_date=since_date)
+    emails = retrieve_pos_emails(
+        user_id="default_user",
+        since_date=since_date,
+        debug_html=debug_html,
+    )
     log.info(f"Step 1 complete — {len(emails)} new settlement email(s) fetched")
 
     if not emails:
@@ -106,34 +118,31 @@ def run_pipeline(since_date: Optional[str] = None) -> dict:
     errors         = []
     ai_used        = None
 
-    for email in emails:
+    for email_item in emails:
         try:
-            log.info(f"Processing email: {email.get('subject', 'No subject')}")
+            log.info(f"Processing email: {email_item.get('subject', 'No subject')}")
 
             # AI extraction
-            result = extract_pos_data_with_fallback(email, POS_EXTRACTION_PROMPT)
+            result = extract_pos_data_with_fallback(email_item, POS_EXTRACTION_PROMPT)
             if result is None:
-                errors.append(f"AI extraction failed for: {email.get('subject')}")
+                errors.append(f"AI extraction failed for: {email_item.get('subject')}")
                 continue
 
             transactions = result.get("transactions", [])
             ai_used = result.get("_meta", {}).get("extracted_by", ai_used)
 
             # Detect provider from email sender
-            provider = _detect_provider(email.get("sender", ""), settings_by_provider)
+            provider = _detect_provider(email_item.get("sender", ""), settings_by_provider)
 
-            # Update the processed_emails row that was already inserted by
-            # dynamic_email_retriever (mark_email_processed runs before AI).
-            # We INSERT-or-update (upsert) so the pipeline is idempotent even
-            # if this code path is somehow reached without a prior insert.
+            # Update the processed_emails row (upsert — idempotent)
             email_row = supabase.table("processed_emails").upsert({
-                "message_id":        email["message_id"],
-                "sender_email":      email.get("sender"),
-                "email_date":        email.get("email_date"),
-                "email_time":        email.get("email_time"),
+                "message_id":        email_item["message_id"],
+                "sender_email":      email_item.get("sender"),
+                "email_date":        email_item.get("email_date"),
+                "email_time":        email_item.get("email_time"),
                 "provider":          provider,
-                "subject":           email.get("subject"),
-                "has_attachments":   email.get("has_attachments", False),
+                "subject":           email_item.get("subject"),
+                "has_attachments":   email_item.get("has_attachments", False),
                 "transaction_count": len(transactions),
                 "processing_status": "success",
                 "ai_provider_used":  ai_used,
@@ -165,14 +174,23 @@ def run_pipeline(since_date: Optional[str] = None) -> dict:
                         settings=settings,
                     )
 
+                # Normalise direction value from AI output
+                direction_raw = tx.get("direction")
+                direction = None
+                if isinstance(direction_raw, str):
+                    direction_upper = direction_raw.strip().upper()
+                    if direction_upper in ("DEBIT", "CREDIT"):
+                        direction = direction_upper
+
                 supabase.table("transactions").upsert({
                     "processed_email_id":    processed_email_id,
                     "terminal_id":           tx.get("terminal_id"),
                     "provider":              provider,
                     "transaction_type":      tx.get("type", "UNKNOWN"),
+                    "direction":             direction,
                     "amount":                float(tx.get("amount", 0)),
                     "status":                "SUCCESSFUL",
-                    "transaction_date":      tx.get("date") or email.get("email_date"),
+                    "transaction_date":      tx.get("date") or email_item.get("email_date"),
                     "transaction_reference": tx.get("reference"),
                     "customer_charge":       profit_data["customer_charge"],
                     "provider_fee":          profit_data["provider_fee"],
@@ -188,7 +206,7 @@ def run_pipeline(since_date: Optional[str] = None) -> dict:
             time.sleep(3)  # Avoid Groq rate limits on rapid-fire requests
 
         except Exception as e:
-            log.exception(f"Error processing email: {email.get('subject')}")
+            log.exception(f"Error processing email: {email_item.get('subject')}")
             errors.append(str(e))
 
     duration = round((datetime.now(timezone.utc) - start).total_seconds(), 2)
@@ -216,7 +234,6 @@ def _detect_provider(sender_email: str, settings_by_provider: dict) -> Optional[
     for provider_key in settings_by_provider:
         if provider_key in sender:
             return provider_key
-    # Common fallbacks
     if "moniepoint" in sender: return "moniepoint"
     if "opay" in sender:       return "opay"
     if "palmpay" in sender:    return "palmpay"
@@ -299,23 +316,32 @@ def server_mode() -> None:
             log.warning("Rejected request with invalid webhook signature")
             raise HTTPException(status_code=401, detail="Invalid signature")
 
-        # Parse optional since_date from request body for backfilling
         since_date: Optional[str] = None
+        debug_html: bool          = False
+
         try:
             import json as _json
             payload = _json.loads(body) if body else {}
+
             raw_date = payload.get("since_date")
             if raw_date:
-                # Validate format YYYY-MM-DD
                 datetime.strptime(raw_date, "%Y-%m-%d")
                 since_date = raw_date
+
+            if payload.get("debug_html") is True:
+                debug_html = True
+                log.info("debug_html=true received — raw HTML will be logged for this run")
+
         except (ValueError, Exception):
             raise HTTPException(status_code=400, detail="since_date must be YYYY-MM-DD format")
 
         log.info(f"Pipeline triggered via webhook at {datetime.now(timezone.utc).isoformat()}")
         loop = asyncio.get_event_loop()
         try:
-            result = await loop.run_in_executor(None, lambda: run_pipeline(since_date))
+            result = await loop.run_in_executor(
+                None,
+                lambda: run_pipeline(since_date, debug_html),
+            )
         except Exception as exc:
             log.exception("Pipeline raised an unhandled exception")
             raise HTTPException(status_code=500, detail=str(exc)) from exc

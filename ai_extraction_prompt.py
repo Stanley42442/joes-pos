@@ -36,29 +36,43 @@ INSTRUCTIONS
 5. EXTRACT the terminal ID if present. Look for labels like:
    "Terminal ID", "TID", "POS ID", "Terminal", "Serial No.", "Terminal SN".
 
-6. For ATTACHMENT data (CSV/Excel rows):
+6. DETERMINE the direction of each transaction:
+   - "CREDIT" — money or profit ARRIVING for the merchant:
+       e.g. inbound transfer received, cash deposit into account,
+       POS settlement payout, commission earned on airtime/data/bills
+   - "DEBIT" — money LEAVING the merchant account:
+       e.g. outgoing transfer sent to another account or bank,
+       bill payment (airtime, data, electricity, TV, betting) paid out,
+       any transaction where the merchant's balance DECREASES
+   - For a POS WITHDRAWAL: a customer withdraws cash from the merchant's
+     terminal. The merchant's cash DECREASES but they EARN a service fee.
+     Direction = "CREDIT" (the fee is the profit — the cash exchange is the service).
+   - When direction cannot be determined, use null.
+
+7. For ATTACHMENT data (CSV/Excel rows):
    - Each row that represents a transaction becomes a separate JSON object.
    - Use the column headers to identify field values.
 
-7. Only include SUCCESSFUL transactions.
+8. Only include SUCCESSFUL transactions.
    If no status is stated, assume "SUCCESS".
    If a row is explicitly "FAILED", "DECLINED", or "REVERSED", set status to "FAILED"
    but still include the row so the dashboard can display it correctly.
 
-8. If the email is a DAILY SUMMARY rather than a transaction list
+9. If the email is a DAILY SUMMARY rather than a transaction list
    (e.g. "Total Withdrawals Today: ₦250,000 | 35 transactions"), create one
    JSON object per summary line. Set reference to null for summary rows.
 
-9. If you cannot find any transactions, return: {"transactions": []}
+10. If you cannot find any transactions, return: {"transactions": []}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ALLOWED CATEGORIES  (map ALL local terms to one of these exact strings)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 "WITHDRAWAL"   → Cash Withdrawal, Cashout, Cash Out, Card Withdrawal, Agency Withdrawal
-"TRANSFER"     → Fund Transfer, Send Money, Bank Transfer, Outbound Transfer, Remittance
-"DEPOSIT"      → Inbound Transfer, Cash Deposit, Wallet Funding, Lodgement, Cash In
-"AIRTIME"      → Airtime, Recharge, VTU, Airtime Top-up
+"TRANSFER"     → Fund Transfer, Send Money, Bank Transfer, Outbound Transfer, Remittance,
+                 Transfer Successful, Inbound Transfer (use direction to distinguish)
+"DEPOSIT"      → Cash Deposit, Wallet Funding, Lodgement, Cash In, Account Credit
+"AIRTIME"      → Airtime, Recharge, VTU, Airtime Top-up, Airtime Purchase
 "DATA"         → Data Bundle, Data Subscription, Internet Bundle, MB/GB purchase
 "ELECTRICITY"  → Electricity, NEPA, PHCN, Prepaid Meter, IKEDC, EKEDC, KEDCO, AEDC, BEDC
 "TV"           → DSTV, GOTV, Startimes, Cable TV, TV Subscription, DStv, GoTV
@@ -75,14 +89,15 @@ Its value is an array of transaction objects with these fields:
 {
   "transactions": [
     {
-      "type":        "WITHDRAWAL",      // REQUIRED. One of the ALLOWED CATEGORIES above.
-      "amount":      5000.0,            // REQUIRED. Pure float. No symbols or commas.
-      "status":      "SUCCESS",         // REQUIRED. "SUCCESS" or "FAILED".
-      "provider":    "Moniepoint",      // REQUIRED. Provider brand name. null if unknown.
-      "terminal_id": "2001234567",      // Terminal ID / TID / POS Serial. null if absent.
-      "reference":   "091234567890",    // Transaction reference or ID. null if absent.
-      "date":        "2025-07-04",      // YYYY-MM-DD format. null if absent.
-      "time":        "14:32:00"         // HH:MM:SS format. null if absent.
+      "type":        "TRANSFER",       // REQUIRED. One of the ALLOWED CATEGORIES above.
+      "direction":   "DEBIT",          // REQUIRED. "DEBIT", "CREDIT", or null if unknown.
+      "amount":      5000.0,           // REQUIRED. Pure float. No symbols or commas.
+      "status":      "SUCCESS",        // REQUIRED. "SUCCESS" or "FAILED".
+      "provider":    "OPay",           // REQUIRED. Provider brand name. null if unknown.
+      "terminal_id": "2001234567",     // Terminal ID / TID / POS Serial. null if absent.
+      "reference":   "091234567890",   // Transaction reference or ID. null if absent.
+      "date":        "2025-07-04",     // YYYY-MM-DD format. null if absent.
+      "time":        "14:32:00"        // HH:MM:SS format. null if absent.
     }
   ]
 }
