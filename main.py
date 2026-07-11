@@ -46,7 +46,15 @@ def validate_env() -> list[str]:
 
 
 # ── Core pipeline ─────────────────────────────────────────────────
-def run_pipeline() -> dict:
+def run_pipeline(since_date: Optional[str] = None) -> dict:
+    """
+    Run the full email → AI → DB pipeline.
+
+    Args:
+        since_date: Optional ISO date string "YYYY-MM-DD". When provided the
+                    IMAP search fetches emails from that date onwards, enabling
+                    backfilling of historical data. Defaults to today.
+    """
     from dynamic_email_retriever import retrieve_pos_emails
     from pipeline_architecture import extract_pos_data_with_fallback
     from ai_extraction_prompt import POS_EXTRACTION_PROMPT
@@ -61,10 +69,12 @@ def run_pipeline() -> dict:
     start = datetime.now(timezone.utc)
     log.info("=" * 55)
     log.info("POS Pipeline starting")
+    if since_date:
+        log.info(f"Backfill mode — fetching emails since {since_date}")
     log.info("=" * 55)
 
     # ── Step 1: Fetch emails ──────────────────────────────────────
-    emails = retrieve_pos_emails(user_id="default_user")
+    emails = retrieve_pos_emails(user_id="default_user", since_date=since_date)
     log.info(f"Step 1 complete — {len(emails)} new settlement email(s) fetched")
 
     if not emails:
@@ -287,10 +297,23 @@ def server_mode() -> None:
             log.warning("Rejected request with invalid webhook signature")
             raise HTTPException(status_code=401, detail="Invalid signature")
 
+        # Parse optional since_date from request body for backfilling
+        since_date: Optional[str] = None
+        try:
+            import json as _json
+            payload = _json.loads(body) if body else {}
+            raw_date = payload.get("since_date")
+            if raw_date:
+                # Validate format YYYY-MM-DD
+                datetime.strptime(raw_date, "%Y-%m-%d")
+                since_date = raw_date
+        except (ValueError, Exception):
+            raise HTTPException(status_code=400, detail="since_date must be YYYY-MM-DD format")
+
         log.info(f"Pipeline triggered via webhook at {datetime.now(timezone.utc).isoformat()}")
         loop = asyncio.get_event_loop()
         try:
-            result = await loop.run_in_executor(None, run_pipeline)
+            result = await loop.run_in_executor(None, lambda: run_pipeline(since_date))
         except Exception as exc:
             log.exception("Pipeline raised an unhandled exception")
             raise HTTPException(status_code=500, detail=str(exc)) from exc

@@ -361,9 +361,15 @@ def mark_email_processed(message_id: Optional[str], sender_email: str,
 # ---------------------------------------------------------------------------
 # Main retrieval function
 # ---------------------------------------------------------------------------
-def retrieve_pos_emails(user_id: str) -> list[dict]:
+def retrieve_pos_emails(user_id: str, since_date: str | None = None) -> list[dict]:
     """
-    Entry point for the nightly cron job.
+    Entry point for the nightly cron job and manual backfill runs.
+
+    Args:
+        user_id:    Supabase user identifier (use "default_user" for single-tenant).
+        since_date: Optional ISO date string "YYYY-MM-DD". When provided the IMAP
+                    search starts from that date, enabling historical backfilling.
+                    Defaults to today (normal nightly behaviour).
 
     Returns a list of email dicts ready to be handed to the AI pipeline:
     {
@@ -389,11 +395,22 @@ def retrieve_pos_emails(user_id: str) -> list[dict]:
 
     log.info(f"Authorized senders: {authorized_senders}")
 
-    # Build and execute the IMAP search — targets UNSEEN emails from known senders only.
-    # The Message-ID + sender+date checks below are the absolute source of truth for deduplication.
-    from_query  = build_imap_from_query(authorized_senders)
-    today       = datetime.datetime.utcnow().strftime("%d-%b-%Y")  # e.g. "10-Jul-2026"
-    search_criteria = f'(SINCE "{today}" {from_query})'
+    # Resolve the SINCE date — use provided date for backfill, today for normal runs.
+    if since_date:
+        try:
+            parsed = datetime.datetime.strptime(since_date, "%Y-%m-%d")
+            since_str = parsed.strftime("%d-%b-%Y")  # e.g. "09-Jul-2026"
+        except ValueError:
+            log.warning(f"Invalid since_date format '{since_date}' — falling back to today.")
+            since_str = datetime.datetime.utcnow().strftime("%d-%b-%Y")
+    else:
+        since_str = datetime.datetime.utcnow().strftime("%d-%b-%Y")  # e.g. "10-Jul-2026"
+
+    # Build and execute the IMAP search.
+    # The Message-ID check below is the absolute source of truth for deduplication —
+    # already-processed emails are skipped regardless of the SINCE window.
+    from_query      = build_imap_from_query(authorized_senders)
+    search_criteria = f'(SINCE "{since_str}" {from_query})'
     log.info(f"IMAP search: {search_criteria}")
 
     status, messages = mail.search(None, search_criteria)

@@ -8,15 +8,34 @@ No rates are hardcoded — the user owns all values.
 ──────────────────────────────────────────────────────────────────
 Column names match provider_settings exactly:
 ──────────────────────────────────────────────────────────────────
-Withdrawals (tiered):
-    withdrawal_customer_charge_per_tier   ₦ charge per tier band
-    withdrawal_tier_step                  ₦ width of one tier band
-    withdrawal_provider_fee_percentage    provider's % of amount (e.g. 0.005 = 0.5%)
-    withdrawal_provider_fee_flat          cap on provider fee (0 = no cap)
+Fee type selectors (stored as 'flat' or 'tiered'):
+    withdrawal_fee_type   — default 'tiered'
+    transfer_fee_type     — default 'flat'
+    deposit_fee_type      — default 'flat'
 
-Transfers / Deposits (flat):
-    transfer_customer_charge / transfer_provider_fee
-    deposit_customer_charge  / deposit_provider_fee
+Withdrawals:
+    TIERED mode (withdrawal_fee_type = 'tiered'):
+        withdrawal_customer_charge_per_tier   ₦ charge per tier band
+        withdrawal_tier_step                  ₦ width of one tier band
+        withdrawal_provider_fee_percentage    provider's % of amount
+        withdrawal_provider_fee_flat          cap on provider fee (0 = no cap)
+    FLAT mode (withdrawal_fee_type = 'flat'):
+        withdrawal_customer_charge            flat ₦ charge to customer
+        withdrawal_provider_fee               flat ₦ fee from provider
+
+Transfers:
+    FLAT mode (transfer_fee_type = 'flat'):
+        transfer_customer_charge / transfer_provider_fee
+    TIERED mode (transfer_fee_type = 'tiered'):
+        transfer_customer_charge_per_tier / transfer_tier_step
+        transfer_provider_fee_percentage  / transfer_provider_fee_flat
+
+Deposits:
+    FLAT mode (deposit_fee_type = 'flat'):
+        deposit_customer_charge / deposit_provider_fee
+    TIERED mode (deposit_fee_type = 'tiered'):
+        deposit_customer_charge_per_tier / deposit_tier_step
+        deposit_provider_fee_percentage  / deposit_provider_fee_flat
 
 VAS (commission from provider — stored as decimals, e.g. 0.005 = 0.5%):
     airtime_commission_percentage
@@ -61,11 +80,19 @@ def _get(settings: dict, key: str, default: float = 0.0) -> float:
         return default
 
 
-def _calc_withdrawal_customer_charge(
+def _get_fee_type(settings: dict, key: str, default: str) -> str:
+    """Safely fetch a fee_type setting ('flat' or 'tiered'), returning default if missing."""
+    val = settings.get(key)
+    if val in ("flat", "tiered"):
+        return val
+    return default
+
+
+def _calc_tiered_customer_charge(
     amount: float, tier_step: float, charge_per_tier: float
 ) -> float:
     """
-    Tiered charge: every ₦[tier_step] withdrawn costs ₦[charge_per_tier].
+    Tiered charge: every ₦[tier_step] costs ₦[charge_per_tier].
 
     Examples (tier_step=5000, charge_per_tier=100):
         ₦4,999 → ceil(4999/5000)=1 → ₦100
@@ -78,7 +105,7 @@ def _calc_withdrawal_customer_charge(
     return tiers * charge_per_tier
 
 
-def _calc_withdrawal_provider_fee(
+def _calc_tiered_provider_fee(
     amount: float, rate: float, cap: float, minimum: float = 0.0
 ) -> float:
     """
@@ -89,6 +116,42 @@ def _calc_withdrawal_provider_fee(
     if cap > 0:
         raw = min(raw, cap)
     return max(minimum, raw)
+
+
+# ─────────────────────────────────────────────────────────────────
+# Per-type calculators (flat and tiered)
+# ─────────────────────────────────────────────────────────────────
+
+def _calc_flat(
+    settings: dict, charge_key: str, fee_key: str
+) -> tuple[float, float]:
+    """Returns (customer_charge, provider_fee) for flat-rate types."""
+    return (
+        _get(settings, charge_key, 0),
+        _get(settings, fee_key,    0),
+    )
+
+
+def _calc_tiered(
+    amount: float,
+    settings: dict,
+    charge_per_tier_key: str,
+    tier_step_key: str,
+    provider_pct_key: str,
+    provider_cap_key: str,
+) -> tuple[float, float]:
+    """Returns (customer_charge, provider_fee) for tiered types."""
+    customer_charge = _calc_tiered_customer_charge(
+        amount,
+        _get(settings, tier_step_key,        5000),
+        _get(settings, charge_per_tier_key,   100),
+    )
+    provider_fee = _calc_tiered_provider_fee(
+        amount,
+        _get(settings, provider_pct_key,  0.005),
+        _get(settings, provider_cap_key,  0),
+    )
+    return customer_charge, provider_fee
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -117,29 +180,63 @@ def calculate_transaction_profit(
 
     # ── Cash Withdrawals ─────────────────────────────────────────
     if t == "WITHDRAWAL":
-        customer_charge = _calc_withdrawal_customer_charge(
-            amount,
-            _get(settings, "withdrawal_tier_step",                5000),
-            _get(settings, "withdrawal_customer_charge_per_tier",  100),
-        )
-        provider_fee = _calc_withdrawal_provider_fee(
-            amount,
-            _get(settings, "withdrawal_provider_fee_percentage",  0.005),
-            _get(settings, "withdrawal_provider_fee_flat",         0),     # 0 = no cap
-        )
-        method = "tiered"
+        fee_type = _get_fee_type(settings, "withdrawal_fee_type", "tiered")
+        if fee_type == "flat":
+            customer_charge, provider_fee = _calc_flat(
+                settings,
+                "withdrawal_customer_charge",
+                "withdrawal_provider_fee",
+            )
+            method = "flat"
+        else:
+            customer_charge, provider_fee = _calc_tiered(
+                amount, settings,
+                "withdrawal_customer_charge_per_tier",
+                "withdrawal_tier_step",
+                "withdrawal_provider_fee_percentage",
+                "withdrawal_provider_fee_flat",
+            )
+            method = "tiered"
 
     # ── Transfers ────────────────────────────────────────────────
     elif t == "TRANSFER":
-        customer_charge = _get(settings, "transfer_customer_charge", 0)
-        provider_fee    = _get(settings, "transfer_provider_fee",    0)
-        method          = "flat"
+        fee_type = _get_fee_type(settings, "transfer_fee_type", "flat")
+        if fee_type == "tiered":
+            customer_charge, provider_fee = _calc_tiered(
+                amount, settings,
+                "transfer_customer_charge_per_tier",
+                "transfer_tier_step",
+                "transfer_provider_fee_percentage",
+                "transfer_provider_fee_flat",
+            )
+            method = "tiered"
+        else:
+            customer_charge, provider_fee = _calc_flat(
+                settings,
+                "transfer_customer_charge",
+                "transfer_provider_fee",
+            )
+            method = "flat"
 
     # ── Deposits ─────────────────────────────────────────────────
     elif t == "DEPOSIT":
-        customer_charge = _get(settings, "deposit_customer_charge", 0)
-        provider_fee    = _get(settings, "deposit_provider_fee",    0)
-        method          = "flat"
+        fee_type = _get_fee_type(settings, "deposit_fee_type", "flat")
+        if fee_type == "tiered":
+            customer_charge, provider_fee = _calc_tiered(
+                amount, settings,
+                "deposit_customer_charge_per_tier",
+                "deposit_tier_step",
+                "deposit_provider_fee_percentage",
+                "deposit_provider_fee_flat",
+            )
+            method = "tiered"
+        else:
+            customer_charge, provider_fee = _calc_flat(
+                settings,
+                "deposit_customer_charge",
+                "deposit_provider_fee",
+            )
+            method = "flat"
 
     # ── Airtime ──────────────────────────────────────────────────
     elif t == "AIRTIME":
@@ -223,21 +320,6 @@ def calculate_daily_summary(
     Process a full day's extracted transactions and produce:
       - terminal_summaries: per-terminal breakdown keyed by terminal_id (or provider name)
       - cumulative_summary: totals across all terminals
-
-    Args:
-        transactions:         List of AI-extracted transaction dicts.
-                              Each must have: type, amount, status, provider (str),
-                              and optionally terminal_id.
-
-        settings_by_provider: Dict mapping provider name (lowercase) → settings dict.
-                              Built by fetching all rows from provider_settings table.
-                              e.g. { "moniepoint": {...}, "opay": {...} }
-
-    Returns:
-        {
-            "terminal_summaries": { "TID001": { ... }, "TID002": { ... } },
-            "cumulative_summary": { "total_profit": ..., "by_type": { ... } }
-        }
     """
     terminal_summaries: dict[str, dict] = {}
 
