@@ -192,15 +192,19 @@ def extract_attachments(msg) -> list[dict]:
     for part in msg.walk():
         content_type        = part.get_content_type()
         content_disposition = str(part.get("Content-Disposition", ""))
+        filename            = part.get_filename()
 
-        if "attachment" not in content_disposition and "inline" not in content_disposition:
+        # Accept parts with explicit attachment/inline disposition,
+        # OR parts with a filename but no disposition header (OPay sends PDFs this way).
+        has_disposition = "attachment" in content_disposition or "inline" in content_disposition
+        if not has_disposition and not filename:
             continue
 
         if content_type not in ATTACHMENT_MIME_MAP:
             log.info(f"Skipping unsupported attachment type: {content_type}")
             continue
 
-        filename        = part.get_filename() or f"attachment.{ATTACHMENT_MIME_MAP[content_type]}"
+        filename        = filename or f"attachment.{ATTACHMENT_MIME_MAP[content_type]}"
         file_bytes      = part.get_payload(decode=True)
         attachment_type = ATTACHMENT_MIME_MAP[content_type]
 

@@ -126,7 +126,9 @@ def run_pipeline(
             log.info(f"Processing email: {subject}")
 
             # ── Route: OPay statement email → dedicated parser (no AI) ──
-            if is_opay_statement_email(sender, subject) and \
+            # Match on sender + attachment type, not subject — OPay sends
+            # the PDF report with varying subjects (or no subject at all).
+            if "opay" in sender.lower() and \
                has_opay_statement_attachment(email_item.get("attachments", [])):
                 transactions = parse_opay_statement(email_item.get("attachments", []))
                 if not transactions:
