@@ -155,8 +155,7 @@ def call_gemini(provider: dict, content: str, system_prompt: str) -> str:
             }
         ],
         "generationConfig": {
-            "temperature":      0.0,    # Deterministic extraction, not creative text
-            "responseMimeType": "application/json",
+            "temperature": 0.0,    # Deterministic extraction, not creative text
         },
     }
 

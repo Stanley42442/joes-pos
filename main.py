@@ -17,6 +17,7 @@ import hmac
 import hashlib
 import logging
 import asyncio
+import time
 from datetime import datetime, timezone, date
 from typing import Optional
 
@@ -184,6 +185,7 @@ def run_pipeline(since_date: Optional[str] = None) -> dict:
             total_saved  += saved
             total_emails += 1
             log.info(f"Email processed — {saved} transaction(s) saved")
+            time.sleep(3)  # Avoid Groq rate limits on rapid-fire requests
 
         except Exception as e:
             log.exception(f"Error processing email: {email.get('subject')}")
