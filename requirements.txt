@@ -10,7 +10,7 @@ beautifulsoup4==4.12.3
 
 # Attachment parsing
 openpyxl==3.1.5        # Excel (.xlsx / .xls)
-pdfplumber==0.11.4     # PDF
+pymupdf==1.24.10       # PDF — lighter than pdfplumber (C library, ~5-10x less memory)
 
 # Supabase client
 supabase==2.10.0

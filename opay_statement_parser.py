@@ -283,16 +283,16 @@ def parse_opay_pdf(file_bytes: bytes, return_text: bool = False):
         return ([], text) if return_text else []
 
     try:
-        import pdfplumber
+        import fitz  # pymupdf
     except ImportError:
-        log.error("pdfplumber not installed — run: pip install pdfplumber")
+        log.error("pymupdf not installed — run: pip install pymupdf")
         return _fail()
 
     try:
         pages_text = []
-        with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
-            for page in pdf.pages:
-                text = page.extract_text()
+        with fitz.open(stream=file_bytes, filetype="pdf") as pdf:
+            for page in pdf:
+                text = page.get_text()
                 if text:
                     pages_text.append(text)
         full_text = "\n".join(pages_text)

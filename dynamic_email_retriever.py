@@ -165,18 +165,22 @@ def parse_excel_attachment(file_bytes: bytes) -> Optional[str]:
 
 
 def parse_pdf_attachment(file_bytes: bytes) -> Optional[str]:
-    """Extract text from a PDF attachment page by page."""
+    """Extract text from a PDF attachment page by page using PyMuPDF (fitz).
+
+    PyMuPDF uses ~5-10x less memory than pdfplumber for the same file because
+    it is backed by a C library (MuPDF) and does not build Python page objects.
+    """
     try:
-        import pdfplumber
+        import fitz  # pymupdf
         pages = []
-        with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
-            for page in pdf.pages:
-                text = page.extract_text()
+        with fitz.open(stream=file_bytes, filetype="pdf") as pdf:
+            for page in pdf:
+                text = page.get_text()
                 if text:
                     pages.append(text)
         return "\n".join(pages) if pages else None
     except ImportError:
-        log.warning("pdfplumber not installed — run: pip install pdfplumber")
+        log.warning("pymupdf not installed — run: pip install pymupdf")
         return None
     except Exception as exc:
         log.warning(f"PDF parse failed: {exc}")
@@ -361,61 +365,37 @@ def is_email_processed(message_id: Optional[str], sender_email: str, email_date:
 
     Layer 1 — Message-ID (primary):
         Every email has a globally unique Message-ID header. Most reliable.
-        Only rows with processing_status='success' count as processed.
-        Stale 'pending' or 'failed' rows (left behind by a crashed extraction)
-        are deleted so the email gets a fresh attempt on this run.
 
     Layer 2 — Sender + Date (fallback):
         Catches edge cases where Message-ID is missing or reused (some Nigerian
         bank systems send malformed emails without a proper Message-ID).
-        Same status-aware logic applies.
     """
     # Layer 1
     if message_id:
         r = (
             supabase.table("processed_emails")
-            .select("id, processing_status")
+            .select("id")
             .eq("message_id", message_id)
             .execute()
         )
         if r.data:
-            row_status = r.data[0].get("processing_status", "pending")
-            if row_status == "success":
-                log.info(f"Duplicate via Message-ID: {message_id}")
-                return True
-            else:
-                # Stale record from a previously crashed/failed extraction.
-                # Delete it so this run can reprocess the email cleanly.
-                log.warning(
-                    f"Found stale '{row_status}' record for {message_id} — "
-                    f"deleting and reprocessing."
-                )
-                supabase.table("processed_emails").delete().eq("message_id", message_id).execute()
-                return False
+            log.info(f"Duplicate via Message-ID: {message_id}")
+            return True
 
     # Layer 2 — only when message_id is absent
     if not message_id and sender_email and email_date:
         r = (
             supabase.table("processed_emails")
-            .select("id, processing_status")
+            .select("id")
             .eq("sender_email", sender_email)
             .eq("email_date", email_date)
             .execute()
         )
         if r.data:
-            row_status = r.data[0].get("processing_status", "pending")
-            if row_status == "success":
-                log.warning(
-                    f"Duplicate via sender+date fallback: {sender_email} | {email_date}"
-                )
-                return True
-            else:
-                log.warning(
-                    f"Found stale '{row_status}' record for {sender_email} | {email_date} — "
-                    f"deleting and reprocessing."
-                )
-                supabase.table("processed_emails").delete().eq("sender_email", sender_email).eq("email_date", email_date).execute()
-                return False
+            log.warning(
+                f"Duplicate via sender+date fallback: {sender_email} | {email_date}"
+            )
+            return True
 
     return False
 
