@@ -361,37 +361,61 @@ def is_email_processed(message_id: Optional[str], sender_email: str, email_date:
 
     Layer 1 — Message-ID (primary):
         Every email has a globally unique Message-ID header. Most reliable.
+        Only rows with processing_status='success' count as processed.
+        Stale 'pending' or 'failed' rows (left behind by a crashed extraction)
+        are deleted so the email gets a fresh attempt on this run.
 
     Layer 2 — Sender + Date (fallback):
         Catches edge cases where Message-ID is missing or reused (some Nigerian
         bank systems send malformed emails without a proper Message-ID).
+        Same status-aware logic applies.
     """
     # Layer 1
     if message_id:
         r = (
             supabase.table("processed_emails")
-            .select("id")
+            .select("id, processing_status")
             .eq("message_id", message_id)
             .execute()
         )
         if r.data:
-            log.info(f"Duplicate via Message-ID: {message_id}")
-            return True
+            row_status = r.data[0].get("processing_status", "pending")
+            if row_status == "success":
+                log.info(f"Duplicate via Message-ID: {message_id}")
+                return True
+            else:
+                # Stale record from a previously crashed/failed extraction.
+                # Delete it so this run can reprocess the email cleanly.
+                log.warning(
+                    f"Found stale '{row_status}' record for {message_id} — "
+                    f"deleting and reprocessing."
+                )
+                supabase.table("processed_emails").delete().eq("message_id", message_id).execute()
+                return False
 
     # Layer 2 — only when message_id is absent
     if not message_id and sender_email and email_date:
         r = (
             supabase.table("processed_emails")
-            .select("id")
+            .select("id, processing_status")
             .eq("sender_email", sender_email)
             .eq("email_date", email_date)
             .execute()
         )
         if r.data:
-            log.warning(
-                f"Duplicate via sender+date fallback: {sender_email} | {email_date}"
-            )
-            return True
+            row_status = r.data[0].get("processing_status", "pending")
+            if row_status == "success":
+                log.warning(
+                    f"Duplicate via sender+date fallback: {sender_email} | {email_date}"
+                )
+                return True
+            else:
+                log.warning(
+                    f"Found stale '{row_status}' record for {sender_email} | {email_date} — "
+                    f"deleting and reprocessing."
+                )
+                supabase.table("processed_emails").delete().eq("sender_email", sender_email).eq("email_date", email_date).execute()
+                return False
 
     return False
 
