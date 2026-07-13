@@ -302,14 +302,24 @@ def extract_raw_html(msg) -> str:
 def build_imap_from_query(senders: list[str]) -> str:
     """
     Build a nested IMAP OR FROM query for multiple sender addresses.
-    IMAP OR is binary, so three senders becomes: OR (FROM a) (OR (FROM b) (FROM c))
+
+    IMAP OR requires exactly two *parenthesised* search-keys:
+        OR (FROM "a") (FROM "b")
+
+    For N senders we nest right-associatively:
+        OR (FROM "a") (OR (FROM "b") (FROM "c"))
+
+    Gmail's IMAP server is strict — omitting the parentheses causes it to
+    reject the query silently and return 0 results, which was the bug.
     """
     if len(senders) == 1:
         return f'FROM "{senders[0]}"'
 
-    result = f'FROM "{senders[-1]}"'
-    for sender in reversed(senders[:-1]):
-        result = f'OR FROM "{sender}" {result}'
+    # Build right-associative tree with explicit parens around every node
+    clauses = [f'FROM "{s}"' for s in senders]
+    result = clauses[-1]                        # innermost: no parens needed yet
+    for clause in reversed(clauses[:-1]):
+        result = f'OR ({clause}) ({result})'    # wrap both sides
     return result
 
 
