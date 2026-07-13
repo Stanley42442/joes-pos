@@ -673,6 +673,135 @@ def server_mode() -> None:
         )
         return {"status": "ok", "reference": raw_ref, "saved": bool(result.data)}
 
+    # ── Manual statement upload ──────────────────────────────────────────────
+    # Accepts a locally-downloaded OPay PDF or Excel statement and parses it
+    # directly into the transactions table — no email required.
+    #
+    # curl -X POST https://joes-pos.onrender.com/upload-statement \
+    #   -H "x-webhook-signature: <sig>" \
+    #   -F "file=@/path/to/statement.pdf"
+    @app.post("/upload-statement")
+    async def upload_statement(
+        request: Request,
+        x_webhook_signature: Optional[str] = Header(None),
+    ):
+        from fastapi import UploadFile, File
+        import gc
+
+        body = await request.body()
+        if not _verify_signature(body or b"", x_webhook_signature):
+            # For multipart, body is not the file — use a simpler secret header check
+            secret = os.environ.get("PIPELINE_WEBHOOK_SECRET", "")
+            if secret and x_webhook_signature != f"Bearer {secret}":
+                raise HTTPException(status_code=401, detail="Invalid signature")
+
+        form   = await request.form()
+        upload = form.get("file")
+        if not upload:
+            raise HTTPException(status_code=400, detail="No file uploaded — use form field 'file'")
+
+        filename   = upload.filename or "upload"
+        file_bytes = await upload.read()
+        ext        = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+
+        from opay_statement_parser import parse_opay_pdf, parse_opay_excel
+        from profit_calculator import calculate_transaction_profit
+        from supabase import create_client as _sc
+
+        _supabase = _sc(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"])
+
+        # Parse based on file type
+        if ext == "pdf":
+            log.info(f"Manual upload: parsing PDF '{filename}' ({len(file_bytes)} bytes)")
+            transactions = parse_opay_pdf(file_bytes)
+        elif ext in ("xlsx", "xls"):
+            log.info(f"Manual upload: parsing Excel '{filename}' ({len(file_bytes)} bytes)")
+            transactions = parse_opay_excel(file_bytes)
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file type '.{ext}' — upload a .pdf or .xlsx statement"
+            )
+
+        # Free memory now that parsing is done
+        del file_bytes
+        gc.collect()
+
+        if not transactions:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Parser extracted 0 transactions. "
+                    "Check that this is an OPay statement PDF or Excel file."
+                )
+            )
+
+        log.info(f"Manual upload: {len(transactions)} transactions parsed from '{filename}'")
+
+        # Fetch provider settings for profit calculation
+        settings_rows    = _supabase.table("provider_settings").select("*").execute()
+        settings_by_prov = {r["provider_name"].lower(): r for r in (settings_rows.data or [])}
+        settings         = settings_by_prov.get("opay")
+
+        rows_to_insert = []
+        for tx in transactions:
+            status = tx.get("status", "").upper()
+            if status not in ("SUCCESS", "SUCCESSFUL"):
+                continue
+
+            profit_data = (
+                calculate_transaction_profit(
+                    amount=float(tx.get("amount", 0)),
+                    transaction_type=tx.get("type", "UNKNOWN"),
+                    settings=settings,
+                )
+                if settings else
+                {"customer_charge": 0.0, "provider_fee": 0.0,
+                 "profit": 0.0, "calculation_method": "unknown"}
+            )
+
+            direction_raw = tx.get("direction")
+            direction = None
+            if isinstance(direction_raw, str):
+                d = direction_raw.strip().upper()
+                if d in ("DEBIT", "CREDIT"):
+                    direction = d
+
+            rows_to_insert.append({
+                "processed_email_id":    None,
+                "terminal_id":           tx.get("terminal_id"),
+                "provider":              "OPay",
+                "transaction_type":      tx.get("type", "UNKNOWN"),
+                "direction":             direction,
+                "amount":                float(tx.get("amount", 0)),
+                "status":                "SUCCESSFUL",
+                "transaction_date":      tx.get("date"),
+                "transaction_reference": tx.get("reference"),
+                "customer_charge":       profit_data["customer_charge"],
+                "provider_fee":          profit_data["provider_fee"],
+                "calculation_method":    profit_data.get("calculation_method"),
+                "raw_data":              tx,
+            })
+
+        saved = 0
+        CHUNK = 500
+        for i in range(0, len(rows_to_insert), CHUNK):
+            chunk = rows_to_insert[i : i + CHUNK]
+            _supabase.table("transactions").upsert(
+                chunk,
+                on_conflict="transaction_reference,transaction_date,provider",
+                ignore_duplicates=True,
+            ).execute()
+            saved += len(chunk)
+
+        log.info(f"Manual upload complete — {saved} rows upserted from '{filename}'")
+        return {
+            "status":   "ok",
+            "filename": filename,
+            "parsed":   len(transactions),
+            "saved":    saved,
+        }
+
     port = int(os.environ.get("PORT", 8000))
     log.info(f"Starting POS pipeline server on port {port}")
     uvicorn.run(app, host="0.0.0.0", port=port, log_level="info")

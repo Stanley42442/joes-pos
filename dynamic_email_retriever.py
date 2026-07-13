@@ -211,10 +211,23 @@ def extract_attachments(msg) -> list[dict]:
         if not file_bytes:
             continue
 
+        # PDFs are NOT pre-parsed here to avoid loading pdfplumber twice:
+        # - Rule-based parsers (e.g. OPay) call parse_opay_pdf() from raw_bytes directly.
+        # - AI route: pipeline_architecture.py lazily extracts text if content_text is None.
+        # Excel and CSV are light enough to parse eagerly.
+        if attachment_type == "pdf":
+            log.info(f"Deferred PDF text extraction: {filename} ({len(file_bytes)} bytes)")
+            results.append({
+                "filename":        filename,
+                "attachment_type": "pdf",
+                "content_text":    None,   # extracted lazily when needed
+                "raw_bytes":       file_bytes,
+            })
+            continue
+
         parser_map = {
             "csv":   parse_csv_attachment,
             "excel": parse_excel_attachment,
-            "pdf":   parse_pdf_attachment,
         }
         content_text = parser_map[attachment_type](file_bytes)
 
@@ -225,8 +238,8 @@ def extract_attachments(msg) -> list[dict]:
                 "attachment_type": attachment_type,
                 "content_text":    content_text,
                 # raw_bytes preserved so the OPay statement parser can re-parse
-                # with full fidelity (openpyxl/pdfplumber directly from bytes)
-                "raw_bytes":       file_bytes if attachment_type in ("excel", "pdf") else None,
+                # with full fidelity (openpyxl directly from bytes)
+                "raw_bytes":       file_bytes if attachment_type == "excel" else None,
             }
             results.append(attachment_record)
         else:
@@ -302,24 +315,14 @@ def extract_raw_html(msg) -> str:
 def build_imap_from_query(senders: list[str]) -> str:
     """
     Build a nested IMAP OR FROM query for multiple sender addresses.
-
-    IMAP OR requires exactly two *parenthesised* search-keys:
-        OR (FROM "a") (FROM "b")
-
-    For N senders we nest right-associatively:
-        OR (FROM "a") (OR (FROM "b") (FROM "c"))
-
-    Gmail's IMAP server is strict — omitting the parentheses causes it to
-    reject the query silently and return 0 results, which was the bug.
+    IMAP OR is binary, so three senders becomes: OR (FROM a) (OR (FROM b) (FROM c))
     """
     if len(senders) == 1:
         return f'FROM "{senders[0]}"'
 
-    # Build right-associative tree with explicit parens around every node
-    clauses = [f'FROM "{s}"' for s in senders]
-    result = clauses[-1]                        # innermost: no parens needed yet
-    for clause in reversed(clauses[:-1]):
-        result = f'OR ({clause}) ({result})'    # wrap both sides
+    result = f'FROM "{senders[-1]}"'
+    for sender in reversed(senders[:-1]):
+        result = f'OR FROM "{sender}" {result}'
     return result
 
 

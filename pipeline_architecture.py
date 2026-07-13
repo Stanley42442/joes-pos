@@ -250,9 +250,23 @@ def extract_pos_data_with_fallback(email_data: dict, system_prompt: str) -> Opti
         content_parts.append(f"[EMAIL BODY]\n{email_data['body']}")
 
     for attachment in email_data.get("attachments", []):
+        content_text = attachment.get("content_text")
+
+        # PDFs are deferred in dynamic_email_retriever to avoid double-loading pdfplumber.
+        # Extract text here only when the AI route actually needs it.
+        if content_text is None and attachment.get("attachment_type") == "pdf":
+            raw = attachment.get("raw_bytes")
+            if raw:
+                from dynamic_email_retriever import parse_pdf_attachment
+                content_text = parse_pdf_attachment(raw)
+                attachment["content_text"] = content_text  # cache for reuse
+
+        if not content_text:
+            continue
+
         content_parts.append(
             f"[ATTACHMENT: {attachment['filename']} ({attachment['attachment_type']})]\n"
-            f"{attachment['content_text']}"
+            f"{content_text}"
         )
 
     if not content_parts:
