@@ -269,16 +269,24 @@ def _parse_amount_pdf(raw: str) -> tuple[float, str]:
     return amount, direction
 
 
-def parse_opay_pdf(file_bytes: bytes) -> list[dict]:
+def parse_opay_pdf(file_bytes: bytes, return_text: bool = False):
     """
     Parse an OPay Transaction Reports PDF.
-    Returns list of transaction dicts or [] on failure.
+
+    Args:
+        file_bytes:  Raw PDF bytes.
+        return_text: When True, returns (transactions, full_text) so callers
+                     can cache the extracted text and avoid double pdfplumber loads.
+                     When False (default), returns just the transactions list.
     """
+    def _fail(text=""):
+        return ([], text) if return_text else []
+
     try:
         import pdfplumber
     except ImportError:
         log.error("pdfplumber not installed — run: pip install pdfplumber")
-        return []
+        return _fail()
 
     try:
         pages_text = []
@@ -290,7 +298,7 @@ def parse_opay_pdf(file_bytes: bytes) -> list[dict]:
         full_text = "\n".join(pages_text)
     except Exception as exc:
         log.warning(f"OPay PDF: failed to extract text: {exc}")
-        return []
+        return _fail()
 
     transactions = []
     for line in full_text.split("\n"):
@@ -329,7 +337,7 @@ def parse_opay_pdf(file_bytes: bytes) -> list[dict]:
         })
 
     log.info(f"OPay PDF parser: extracted {len(transactions)} transactions")
-    return transactions
+    return (transactions, full_text) if return_text else transactions
 
 
 # ===========================================================================
@@ -355,7 +363,10 @@ def parse_opay_statement(attachments: list[dict]) -> list[dict]:
         if att.get("attachment_type") == "pdf":
             raw = att.get("raw_bytes")
             if raw:
-                txns = parse_opay_pdf(raw)
+                txns, extracted_text = parse_opay_pdf(raw, return_text=True)
+                # Cache extracted text so AI fallback doesn't re-load pdfplumber
+                if extracted_text and not att.get("content_text"):
+                    att["content_text"] = extracted_text
                 if txns:
                     return txns
                 log.warning("OPay PDF parser returned 0 transactions")
