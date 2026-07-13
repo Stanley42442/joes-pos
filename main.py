@@ -215,21 +215,41 @@ def _run_pipeline_inner(
             ):
                 transactions = parse_opay_statement(attachments)
                 if not transactions:
-                    errors.append(f"Rule-based parser returned 0 transactions: {subject}")
-                    send_alert(
-                        AlertType.FORMAT_CHANGE,
-                        f"Rule-based parser returned 0 transactions — possible format change",
-                        f"The {provider} rule-based parser processed '{subject}' but extracted "
-                        f"no transactions. The provider may have changed their email/file format.",
-                        context={
-                            "provider":    provider or "unknown",
-                            "subject":     subject,
-                            "email_date":  email_item.get("email_date"),
-                            "action":      "Check Render logs. May need parser update.",
-                        },
+                    log.warning(
+                        f"  Rule-based parser returned 0 transactions for '{subject}' "
+                        f"— falling back to AI extraction"
                     )
-                    continue
-                log.info(f"  Rule-based parser: {len(transactions)} transactions")
+                    # Fall through to AI extraction below rather than giving up.
+                    # This handles statement formats the rule-based parser doesn't
+                    # recognise yet (e.g. account-statement PDFs vs Transaction Reports).
+                    smart_prompt, is_discovery = build_smart_prompt(POS_EXTRACTION_PROMPT, provider_config)
+                    result = extract_pos_data_with_fallback(email_item, smart_prompt)
+                    if result is None:
+                        errors.append(f"Rule-based parser AND AI both failed: {subject}")
+                        queue_failed_email(
+                            supabase, email_item, provider,
+                            "Rule-based parser returned 0 transactions; AI also failed",
+                        )
+                        send_alert(
+                            AlertType.FORMAT_CHANGE,
+                            f"Rule-based parser + AI both failed — manual review needed",
+                            f"Provider: {provider} | Subject: {subject}",
+                            context={
+                                "provider":   provider or "unknown",
+                                "subject":    subject,
+                                "email_date": email_item.get("email_date"),
+                                "action":     "Check Render logs. Parser may need updating.",
+                            },
+                        )
+                        continue
+                    transactions = result.get("transactions", [])
+                    ai_used = result.get("provider_used")
+                    log.info(
+                        f"  AI fallback extracted {len(transactions)} transaction(s) "
+                        f"via {ai_used}"
+                    )
+                else:
+                    log.info(f"  Rule-based parser: {len(transactions)} transactions")
 
             # ── Route 3: AI extraction (all other providers / strategies) ──
             # This covers:
