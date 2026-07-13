@@ -317,11 +317,24 @@ def build_imap_from_query(senders: list[str]) -> str:
 # Supabase helpers
 # ---------------------------------------------------------------------------
 def get_authorized_senders(user_id: str) -> list[str]:
-    """Pull the user's list of approved POS provider email addresses from the DB."""
+    """
+    Pull authorized sender emails from the dynamic provider registry
+    (provider_configs table). Falls back to the legacy authorized_senders
+    table if provider_configs is empty, for backward compatibility.
+    """
+    from provider_manager import get_all_authorized_senders as _from_configs
+    senders = _from_configs(supabase)
+    if senders:
+        return senders
+
+    # Fallback: read from legacy authorized_senders table
+    log.warning(
+        "provider_configs returned no senders — falling back to authorized_senders table. "
+        "Run migration 005_provider_configs.sql and configure providers in Settings."
+    )
     response = (
         supabase.table("authorized_senders")
         .select("sender_email")
-        .eq("user_id", user_id)
         .execute()
     )
     if response.data:

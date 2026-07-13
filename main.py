@@ -66,13 +66,30 @@ def run_pipeline(
     from pipeline_architecture import extract_pos_data_with_fallback
     from ai_extraction_prompt import POS_EXTRACTION_PROMPT
     from profit_calculator import calculate_transaction_profit
-    from opay_statement_parser import is_opay_statement_email, has_opay_statement_attachment, parse_opay_statement
+    from opay_statement_parser import has_opay_statement_attachment, parse_opay_statement
+    from provider_manager import (
+        get_provider_by_sender,
+        build_smart_prompt,
+        save_learned_schema,
+        increment_schema_sample_count,
+    )
+    from alert_manager import send_alert, AlertType
+    from retry_manager import (
+        queue_failed_email,
+        process_retry_queue,
+        get_exhausted_emails,
+        get_queue_summary,
+    )
     from supabase import create_client
 
     supabase = create_client(
         os.environ["SUPABASE_URL"],
         os.environ["SUPABASE_SERVICE_KEY"],
     )
+
+    # Providers that have a dedicated rule-based parser (faster, more reliable).
+    # All other providers fall through to AI extraction.
+    RULE_BASED_PROVIDERS: set[str] = {"opay"}
 
     start = datetime.now(timezone.utc)
     log.info("=" * 55)
@@ -82,6 +99,58 @@ def run_pipeline(
     if debug_html:
         log.info("DEBUG HTML mode enabled — raw email HTML will be logged")
     log.info("=" * 55)
+
+    try:
+        return _run_pipeline_inner(
+            supabase, since_date, debug_html,
+            RULE_BASED_PROVIDERS, start,
+            retrieve_pos_emails, extract_pos_data_with_fallback,
+            POS_EXTRACTION_PROMPT, calculate_transaction_profit,
+            has_opay_statement_attachment, parse_opay_statement,
+            get_provider_by_sender, build_smart_prompt,
+            save_learned_schema, increment_schema_sample_count,
+            send_alert, AlertType,
+            queue_failed_email, process_retry_queue,
+            get_exhausted_emails, get_queue_summary,
+        )
+    except Exception as exc:
+        log.exception("Pipeline crashed with an unhandled exception")
+        send_alert(
+            AlertType.PIPELINE_CRASH,
+            "Pipeline crashed — unhandled exception",
+            str(exc),
+            force=True,
+        )
+        raise
+
+
+def _run_pipeline_inner(
+    supabase, since_date, debug_html,
+    RULE_BASED_PROVIDERS, start,
+    retrieve_pos_emails, extract_pos_data_with_fallback,
+    POS_EXTRACTION_PROMPT, calculate_transaction_profit,
+    has_opay_statement_attachment, parse_opay_statement,
+    get_provider_by_sender, build_smart_prompt,
+    save_learned_schema, increment_schema_sample_count,
+    send_alert, AlertType,
+    queue_failed_email, process_retry_queue,
+    get_exhausted_emails, get_queue_summary,
+) -> dict:
+    """Inner pipeline — called by run_pipeline, wrapped in a crash-alert try/except."""
+
+    # ── Step 0: Process retry queue ───────────────────────────────
+    # Run before fetching new emails so that off-peak retries resolve
+    # as early as possible. Uses the same AI waterfall as normal extraction.
+    log.info("Step 0 — Processing retry queue...")
+    settings_rows_pre = supabase.table("provider_settings").select("*").execute()
+    settings_pre      = {r["provider_name"].lower(): r for r in (settings_rows_pre.data or [])}
+    retry_summary     = process_retry_queue(supabase, settings_pre)
+    if retry_summary["retried"] > 0:
+        log.info(
+            f"Step 0 complete — retried={retry_summary['retried']} "
+            f"resolved={retry_summary['resolved']} "
+            f"still_failed={retry_summary['still_failed']}"
+        )
 
     # ── Step 1: Fetch emails ──────────────────────────────────────
     emails = retrieve_pos_emails(
@@ -121,32 +190,104 @@ def run_pipeline(
 
     for email_item in emails:
         try:
-            subject = email_item.get("subject", "No subject")
-            sender  = email_item.get("sender", "")
+            subject     = email_item.get("subject", "No subject")
+            sender      = email_item.get("sender", "")
+            attachments = email_item.get("attachments", [])
             log.info(f"Processing email: {subject}")
 
-            # ── Route: OPay statement email → dedicated parser (no AI) ──
-            if is_opay_statement_email(sender, subject) and \
-               has_opay_statement_attachment(email_item.get("attachments", [])):
-                transactions = parse_opay_statement(email_item.get("attachments", []))
-                if not transactions:
-                    errors.append(f"OPay statement parser returned 0 transactions: {subject}")
-                    continue
-                log.info(f"OPay statement parser: {len(transactions)} transactions (no AI used)")
+            # ── Look up provider config from the dynamic registry ─────────
+            provider_config  = get_provider_by_sender(supabase, sender)
+            provider         = provider_config["name"] if provider_config else _detect_provider(sender, settings_by_provider)
+            parsing_strategy = (provider_config or {}).get("parsing_strategy", "email_body")
 
-            # ── Route: all other emails → AI extraction ──
-            else:
-                result = extract_pos_data_with_fallback(email_item, POS_EXTRACTION_PROMPT)
-                if result is None:
-                    errors.append(f"AI extraction failed for: {subject}")
+            log.info(f"  Provider: {provider or 'unknown'} | Strategy: {parsing_strategy}")
+
+            # ── Route 1: Webhook-only provider — skip email entirely ───────
+            if parsing_strategy == "webhook":
+                log.info(f"  Skipping email — {provider} uses webhook for real-time data")
+                continue
+
+            # ── Route 2: Rule-based attachment parser (e.g. OPay) ─────────
+            elif (
+                parsing_strategy == "attachment"
+                and provider in RULE_BASED_PROVIDERS
+                and has_opay_statement_attachment(attachments)
+            ):
+                transactions = parse_opay_statement(attachments)
+                if not transactions:
+                    errors.append(f"Rule-based parser returned 0 transactions: {subject}")
+                    send_alert(
+                        AlertType.FORMAT_CHANGE,
+                        f"Rule-based parser returned 0 transactions — possible format change",
+                        f"The {provider} rule-based parser processed '{subject}' but extracted "
+                        f"no transactions. The provider may have changed their email/file format.",
+                        context={
+                            "provider":    provider or "unknown",
+                            "subject":     subject,
+                            "email_date":  email_item.get("email_date"),
+                            "action":      "Check Render logs. May need parser update.",
+                        },
+                    )
                     continue
+                log.info(f"  Rule-based parser: {len(transactions)} transactions")
+
+            # ── Route 3: AI extraction (all other providers / strategies) ──
+            # This covers:
+            #   • email_body providers (AI reads the body text)
+            #   • attachment providers without a rule-based parser yet
+            #     (attachment text is already embedded in email_item by the retriever)
+            #   • new/unknown providers — AI discovers the schema automatically
+            else:
+                smart_prompt, is_discovery = build_smart_prompt(POS_EXTRACTION_PROMPT, provider_config)
+                result = extract_pos_data_with_fallback(email_item, smart_prompt)
+                if result is None:
+                    # All AI providers failed — queue for off-peak retry
+                    errors.append(f"AI extraction failed for: {subject}")
+                    queue_failed_email(
+                        supabase, email_item, provider,
+                        "All AI providers failed (Gemini + Groq + Together AI)",
+                    )
+                    send_alert(
+                        AlertType.AI_ALL_FAILED,
+                        "AI extraction failed — email queued for retry",
+                        f"All 3 AI providers failed for: {subject}",
+                        context={
+                            "provider": provider or "unknown",
+                            "email_date": email_item.get("email_date"),
+                            "will_retry_at": "next off-peak window (2am UTC)",
+                        },
+                    )
+                    continue
+
                 transactions = result.get("transactions", [])
                 ai_used = result.get("_meta", {}).get("extracted_by", ai_used)
 
-            # Detect provider from email sender
-            provider = _detect_provider(email_item.get("sender", ""), settings_by_provider)
+                # ── Schema learning ───────────────────────────────────────
+                if provider_config:
+                    if is_discovery:
+                        # First extraction — check if AI returned schema hints
+                        schema_hints = result.get("_schema_hints")
+                        if schema_hints and isinstance(schema_hints, dict):
+                            # Enrich with provider metadata before storing
+                            schema_hints["provider"] = provider
+                            save_learned_schema(supabase, provider, schema_hints)
+                            log.info(
+                                f"  Schema discovery complete for '{provider}' — "
+                                f"{len(schema_hints.get('field_patterns', {}))} field pattern(s) learned"
+                            )
+                        else:
+                            log.info(
+                                f"  Discovery mode: AI did not return _schema_hints for '{provider}'. "
+                                f"Will retry on next email."
+                            )
+                    else:
+                        # Subsequent extraction — just bump the sample counter
+                        existing_schema = provider_config.get("learned_schema") or {}
+                        if existing_schema:
+                            increment_schema_sample_count(supabase, provider, existing_schema)
 
-            # Update the processed_emails row (upsert — idempotent)
+
+            # ── Update the processed_emails row (upsert — idempotent) ─────
             email_row = supabase.table("processed_emails").upsert({
                 "message_id":        email_item["message_id"],
                 "sender_email":      email_item.get("sender"),
@@ -249,6 +390,28 @@ def run_pipeline(
 
     _record_pipeline_run(supabase, summary["status"], summary)
 
+    # ── Post-run: alert on exhausted retry queue ──────────────────
+    # Emails that have hit MAX_ATTEMPTS need a developer's eye —
+    # they may need a rule-based parser, a manual DB fix, or provider outreach.
+    try:
+        exhausted = get_exhausted_emails(supabase)
+        if exhausted:
+            subjects = ", ".join(e.get("subject", "?") for e in exhausted[:3])
+            if len(exhausted) > 3:
+                subjects += f" (+{len(exhausted) - 3} more)"
+            send_alert(
+                AlertType.RETRY_EXHAUSTED,
+                f"{len(exhausted)} email(s) exhausted all retry attempts",
+                f"These emails could not be processed after {5} attempts and need manual review.",
+                context={
+                    "emails":  subjects,
+                    "action":  "Check failed_extractions table in Supabase. "
+                               "May need a rule-based parser or manual reprocessing.",
+                },
+            )
+    except Exception as exc:
+        log.warning(f"Could not check exhausted queue: {exc}")
+
     log.info("=" * 55)
     log.info(f"Pipeline complete — {summary}")
     log.info("=" * 55)
@@ -256,14 +419,17 @@ def run_pipeline(
 
 
 def _detect_provider(sender_email: str, settings_by_provider: dict) -> Optional[str]:
-    """Guess provider from sender email address."""
+    """
+    Fallback: guess provider from sender email when provider_configs lookup fails.
+    Primary detection is done via provider_manager.get_provider_by_sender().
+    """
     sender = sender_email.lower()
     for provider_key in settings_by_provider:
         if provider_key in sender:
             return provider_key
     if "moniepoint" in sender: return "moniepoint"
-    if "opay" in sender:       return "opay"
-    if "palmpay" in sender:    return "palmpay"
+    if "opay"       in sender: return "opay"
+    if "palmpay"    in sender: return "palmpay"
     return None
 
 
@@ -375,7 +541,32 @@ def server_mode() -> None:
         return result
 
 
-    # ── Moniepoint real-time webhook ─────────────────────────────────────────
+    # ── Retry queue endpoint ──────────────────────────────────────────────────
+    # Processes all emails currently due for retry.
+    # Called automatically at the start of every /run, but can also be triggered
+    # directly for immediate processing (e.g. after an AI outage clears).
+    #
+    # curl -X POST https://joes-pos.onrender.com/retry
+    @app.post("/retry")
+    async def trigger_retry(request: Request):
+        body = await request.body()
+        if not _verify_signature(body, request.headers.get("x-webhook-signature")):
+            raise HTTPException(status_code=401, detail="Invalid signature")
+
+        from supabase import create_client as _sc
+        from retry_manager import process_retry_queue as _prq
+
+        _supabase = _sc(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"])
+        settings  = {
+            r["provider_name"].lower(): r
+            for r in (_supabase.table("provider_settings").select("*").execute().data or [])
+        }
+
+        loop   = asyncio.get_event_loop()
+        result = await loop.run_in_executor(None, lambda: _prq(_supabase, settings))
+        return {"status": "ok", **result}
+
+    # ── Moniepoint real-time webhook ──────────────────────────────────────────
     # Register https://joes-pos.onrender.com/moniepoint/webhook in your
     # Moniepoint dashboard (Settings → Notifications → Webhook URL).
     # Store your Moniepoint webhook secret as MONIEPOINT_WEBHOOK_SECRET in Render.
