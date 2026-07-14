@@ -549,16 +549,29 @@ def server_mode() -> None:
             raise HTTPException(status_code=400, detail="since_date must be YYYY-MM-DD format")
 
         log.info(f"Pipeline triggered via webhook at {datetime.now(timezone.utc).isoformat()}")
+
+        # Run the pipeline in a background thread so we can return 202 immediately.
+        # This is critical: Vercel's serverless function freezes as soon as it
+        # receives a response, so if we blocked here for 30-120 seconds the Vercel
+        # fetch would time out and the pipeline would never start.
         loop = asyncio.get_event_loop()
-        try:
-            result = await loop.run_in_executor(
-                None,
-                lambda: run_pipeline(since_date, debug_html),
-            )
-        except Exception as exc:
-            log.exception("Pipeline raised an unhandled exception")
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
-        return result
+
+        def _run_and_log():
+            try:
+                run_pipeline(since_date, debug_html)
+            except Exception:
+                log.exception("Background pipeline raised an unhandled exception")
+
+        loop.run_in_executor(None, _run_and_log)
+
+        from fastapi.responses import JSONResponse
+        return JSONResponse(
+            status_code=202,
+            content={
+                "status":  "triggered",
+                "message": "Pipeline is running in the background",
+            },
+        )
 
 
     # ── Retry queue endpoint ──────────────────────────────────────────────────
