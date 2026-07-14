@@ -228,6 +228,181 @@ def parse_opay_excel(file_bytes: bytes) -> list[dict]:
 
 
 # ===========================================================================
+# FORMAT A (PDF) — Account Statement parser
+# ===========================================================================
+# OPay sends the Wallet/Savings Account Statement as a PDF with one field per
+# line in this order per transaction:
+#   1. DD Mon YYYY HH:MM:SS          ← Trans. Time
+#   2. DD Mon YYYY                   ← Value Date
+#   3..N. <description lines>        ← multi-line until "--" or amount
+#   N+1. "--" or X,XXX.XX            ← Debit(₦)
+#   N+2. "--" or X,XXX.XX            ← Credit(₦)
+#   N+3. X,XXX.XX                    ← Balance After(₦)
+#   N+4. Mobile | USSD | WEB | ATM   ← Channel
+#   N+5..N+6. <reference parts>      ← Transaction Reference (can wrap)
+#
+# Subject: "Statement for OPay Account <number>"
+
+_STMT_TRANS_TIME_RE = re.compile(r"^\d{2} \w{3} \d{4} \d{2}:\d{2}:\d{2}$")
+_STMT_VALUE_DATE_RE = re.compile(r"^\d{2} \w{3} \d{4}$")
+_STMT_AMOUNT_RE     = re.compile(r"^\d[\d,]*\.\d{2}$")
+_STMT_DASH          = "--"
+
+
+def _parse_amount_stmt(raw: str) -> Optional[float]:
+    """'1,234.56' or '--' → float or None."""
+    if not raw or raw.strip() in (_STMT_DASH, "-", ""):
+        return None
+    try:
+        return float(re.sub(r"[₦,\s]", "", raw))
+    except ValueError:
+        return None
+
+
+def parse_opay_account_statement_pdf(file_bytes: bytes) -> list[dict]:
+    """
+    Parse an OPay Account Statement PDF (Wallet or Savings account).
+    This is FORMAT A in PDF form — same column layout as the Excel statement
+    but exported as a multi-page PDF with one field per line.
+
+    Returns list of transaction dicts, or [] on failure.
+    """
+    try:
+        import fitz  # pymupdf
+    except ImportError:
+        log.warning("pymupdf not installed — run: pip install pymupdf")
+        return []
+
+    try:
+        pages_text = []
+        with fitz.open(stream=file_bytes, filetype="pdf") as pdf:
+            for page in pdf:
+                pages_text.append(page.get_text())
+        raw_lines = "\n".join(pages_text).split("\n")
+    except Exception as exc:
+        log.warning(f"OPay Account Statement PDF: failed to extract text: {exc}")
+        return []
+
+    lines = [l.strip() for l in raw_lines]
+    transactions: list[dict] = []
+    seen_refs: set = set()
+    i = 0
+
+    while i < len(lines):
+        # ── Wait for a transaction timestamp ──────────────────────────────
+        if not _STMT_TRANS_TIME_RE.match(lines[i]):
+            i += 1
+            continue
+
+        trans_time_str = lines[i]
+        i += 1
+
+        # ── Value Date ────────────────────────────────────────────────────
+        if i >= len(lines) or not _STMT_VALUE_DATE_RE.match(lines[i]):
+            continue
+        i += 1  # value date consumed but not stored separately
+
+        # ── Description (multi-line) ──────────────────────────────────────
+        desc_lines: list[str] = []
+        while i < len(lines):
+            l = lines[i]
+            if l == _STMT_DASH or _STMT_AMOUNT_RE.match(l):
+                break
+            if _STMT_TRANS_TIME_RE.match(l):
+                break          # malformed / missing amount fields — abandon
+            if l:
+                desc_lines.append(l)
+            i += 1
+
+        description = " ".join(desc_lines).strip()
+        if not description:
+            continue
+
+        # ── Debit / Credit / Balance / Channel ───────────────────────────
+        if i >= len(lines):
+            break
+        debit_raw = lines[i]; i += 1
+
+        if i >= len(lines):
+            break
+        credit_raw = lines[i]; i += 1
+
+        if i >= len(lines):
+            break
+        i += 1  # balance — consumed but not stored
+
+        if i >= len(lines):
+            break
+        channel = lines[i]; i += 1
+
+        # ── Reference (may span 1-3 lines) ───────────────────────────────
+        # Stop on: next timestamp, value-date-only line (footer dates),
+        # blank lines, or anything that looks like a section header.
+        ref_parts: list[str] = []
+        while i < len(lines):
+            l = lines[i]
+            if (not l
+                    or _STMT_TRANS_TIME_RE.match(l)
+                    or _STMT_VALUE_DATE_RE.match(l)
+                    or _STMT_AMOUNT_RE.match(l)):
+                break
+            ref_parts.append(l)
+            i += 1
+        reference = "".join(ref_parts).strip() or None
+
+        # ── Amounts → direction ───────────────────────────────────────────
+        debit  = _parse_amount_stmt(debit_raw)
+        credit = _parse_amount_stmt(credit_raw)
+
+        if credit is not None and debit is None:
+            amount, direction = credit, "CREDIT"
+        elif debit is not None and credit is None:
+            amount, direction = debit, "DEBIT"
+        elif debit is not None and credit is not None:
+            amount    = max(debit, credit)
+            direction = "DEBIT" if debit >= credit else "CREDIT"
+        else:
+            continue  # both blank — skip (header / footer row)
+
+        # ── Parse timestamp ───────────────────────────────────────────────
+        try:
+            dt       = datetime.strptime(trans_time_str, "%d %b %Y %H:%M:%S")
+            date_str = dt.strftime("%Y-%m-%d")
+            time_str = dt.strftime("%H:%M:%S")
+        except ValueError:
+            date_str = time_str = None
+
+        # ── Classify ──────────────────────────────────────────────────────
+        category, desc_dir = _classify(description)
+        # Honour description-based direction only for clear deposit patterns
+        # (OWealth Interest Earned etc.); trust the column for transfers.
+        if desc_dir == "CREDIT" and category == "DEPOSIT":
+            direction = "CREDIT"
+
+        # ── Deduplication within this PDF ─────────────────────────────────
+        dedup_key = (reference, date_str, time_str)
+        if dedup_key in seen_refs:
+            continue
+        seen_refs.add(dedup_key)
+
+        transactions.append({
+            "type":        category,
+            "direction":   direction,
+            "amount":      amount,
+            "status":      "SUCCESS",
+            "provider":    "OPay",
+            "terminal_id": None,
+            "reference":   reference,
+            "date":        date_str,
+            "time":        time_str,
+            "description": description,
+        })
+
+    log.info(f"OPay Account Statement PDF parser: extracted {len(transactions)} transactions")
+    return transactions
+
+
+# ===========================================================================
 # FORMAT B — PDF parser
 # ===========================================================================
 # Line format: DD-MM-YYYY  Description  [+|-]Amount  Reference
@@ -358,18 +533,28 @@ def parse_opay_statement(attachments: list[dict]) -> list[dict]:
                     return txns
                 log.warning("OPay Excel parser returned 0 transactions — trying PDF")
 
-    # PDF fallback
+    # PDF: try Account Statement format first (Format A PDF — multi-column, one field per line)
+    # then fall back to Transaction Reports format (Format B — single-line regex)
     for att in attachments:
         if att.get("attachment_type") == "pdf":
             raw = att.get("raw_bytes")
-            if raw:
-                txns, extracted_text = parse_opay_pdf(raw, return_text=True)
-                # Cache extracted text so AI fallback doesn't re-load pdfplumber
-                if extracted_text and not att.get("content_text"):
-                    att["content_text"] = extracted_text
-                if txns:
-                    return txns
-                log.warning("OPay PDF parser returned 0 transactions")
+            if not raw:
+                continue
+
+            # ── Format A PDF (Account Statement: DD Mon YYYY HH:MM:SS rows) ──
+            txns = parse_opay_account_statement_pdf(raw)
+            if txns:
+                return txns
+            log.warning("OPay Account Statement PDF parser returned 0 transactions — trying Format B")
+
+            # ── Format B PDF (Transaction Reports: DD-MM-YYYY single-line) ──
+            txns, extracted_text = parse_opay_pdf(raw, return_text=True)
+            # Cache extracted text so AI fallback doesn't re-load pdfplumber
+            if extracted_text and not att.get("content_text"):
+                att["content_text"] = extracted_text
+            if txns:
+                return txns
+            log.warning("OPay PDF parser (Format B) returned 0 transactions")
 
     log.warning("parse_opay_statement: no usable attachment found")
     return []

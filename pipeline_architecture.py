@@ -10,11 +10,9 @@ Requirements:
     pip install httpx
 
 Environment variables (set via direnv .envrc):
-    GEMINI_API_KEY       — Google AI Studio (free tier)
-    GROQ_API_KEY         — Groq (free tier, fast Llama inference)
-    TOGETHER_API_KEY     — Together AI (free tier, Llama models)
-    TELEGRAM_BOT_TOKEN   — Optional: for failure alerts to yourself
-    TELEGRAM_CHAT_ID     — Optional: your Telegram user/chat ID
+    GEMINI_API_KEY       — Google AI Studio (free tier, 1M context window)
+    GROQ_API_KEY         — Groq (free tier, very fast Llama inference)
+    CEREBRAS_API_KEY     — Cerebras (free tier, fastest inference available)
 """
 
 import json
@@ -29,32 +27,45 @@ log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # AI Provider Registry
-# NOTE: Claude Haiku is NOT listed here — it has no free tier (you get billed).
-# The three providers below all have generous free tiers as of 2025.
+#
+# Priority order: Gemini first (largest context — handles big PDFs), then
+# Groq (very fast, but content is truncated to fit its request size limit),
+# then Cerebras (fast free fallback, large context).
+#
+# All three have a free tier as of 2026. Together AI was removed — it is paid.
 # ---------------------------------------------------------------------------
 AI_PROVIDERS = [
     {
-        "name":     "Gemini 3.1 Flash Lite",
-        "type":     "gemini",
-        "model":    "gemini-3.1-flash-lite",
-        "env_key":  "GEMINI_API_KEY",
-        "base_url": "https://generativelanguage.googleapis.com/v1/models/gemini-3.1-flash-lite:generateContent",
+        "name":      "Gemini 2.0 Flash",
+        "type":      "gemini",
+        "model":     "gemini-2.0-flash",
+        "env_key":   "GEMINI_API_KEY",
+        "base_url":  "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent",
+        "timeout":   120,   # large PDFs can take 60-90 s; 30 s was causing timeouts
+        "max_chars": None,  # 1M token context — no truncation needed
     },
     {
-        "name":     "Groq (Llama 3.1 8B)",
-        "type":     "openai_compat",
-        "model":    "llama-3.1-8b-instant",
-        "env_key":  "GROQ_API_KEY",
-        "base_url": "https://api.groq.com/openai/v1/chat/completions",
+        "name":      "Groq (Llama 3.3 70B)",
+        "type":      "openai_compat",
+        "model":     "llama-3.3-70b-versatile",
+        "env_key":   "GROQ_API_KEY",
+        "base_url":  "https://api.groq.com/openai/v1/chat/completions",
+        "timeout":   60,
+        # Groq returns HTTP 413 for oversized payloads. Truncate to 80 000 chars
+        # (~20 K tokens) which comfortably fits within Groq's request size limit.
+        "max_chars": 80_000,
     },
     {
-        "name":     "Together AI (Llama 3.2 11B)",
-        "type":     "openai_compat",
-        "model":    "meta-llama/Llama-3.2-11B-Vision-Instruct-Turbo",
-        "env_key":  "TOGETHER_API_KEY",
-        "base_url": "https://api.together.xyz/v1/chat/completions",
+        "name":      "Cerebras (Llama 3.3 70B)",
+        "type":      "openai_compat",
+        "model":     "llama-3.3-70b",
+        "env_key":   "CEREBRAS_API_KEY",
+        "base_url":  "https://api.cerebras.ai/v1/chat/completions",
+        "timeout":   60,
+        "max_chars": None,  # 128 K context
     },
 ]
+
 
 # ---------------------------------------------------------------------------
 # Schema validation constants
@@ -160,7 +171,8 @@ def call_gemini(provider: dict, content: str, system_prompt: str) -> str:
     }
 
     headers  = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
-    response = httpx.post(url, json=payload, headers=headers, timeout=30)
+    timeout  = provider.get("timeout", 120)
+    response = httpx.post(url, json=payload, headers=headers, timeout=timeout)
     response.raise_for_status()
     return response.json()["candidates"][0]["content"]["parts"][0]["text"]
 
@@ -173,6 +185,15 @@ def call_openai_compat(provider: dict, content: str, system_prompt: str) -> str:
     api_key = os.environ.get(provider["env_key"])
     if not api_key:
         raise ValueError(f"Environment variable '{provider['env_key']}' is not set.")
+
+    # Truncate content if this provider has a request-size limit
+    max_chars = provider.get("max_chars")
+    if max_chars and len(content) > max_chars:
+        log.warning(
+            f"{provider['name']}: content is {len(content):,} chars — truncating to "
+            f"{max_chars:,} chars to avoid HTTP 413."
+        )
+        content = content[:max_chars]
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -187,7 +208,8 @@ def call_openai_compat(provider: dict, content: str, system_prompt: str) -> str:
         ],
     }
 
-    response = httpx.post(provider["base_url"], json=payload, headers=headers, timeout=30)
+    timeout  = provider.get("timeout", 60)
+    response = httpx.post(provider["base_url"], json=payload, headers=headers, timeout=timeout)
     response.raise_for_status()
     return response.json()["choices"][0]["message"]["content"]
 
