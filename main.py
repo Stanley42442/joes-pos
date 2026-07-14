@@ -39,7 +39,7 @@ def validate_env() -> list[str]:
         "SUPABASE_URL",
         "SUPABASE_SERVICE_KEY",
     ]
-    ai_keys = ["GEMINI_API_KEY", "GROQ_API_KEY", "TOGETHER_API_KEY"]
+    ai_keys = ["GEMINI_API_KEY", "GROQ_API_KEY", "CEREBRAS_API_KEY"]
     missing = [k for k in required if not os.environ.get(k)]
     if not any(os.environ.get(k) for k in ai_keys):
         missing.append("(one of GEMINI_API_KEY / GROQ_API_KEY / TOGETHER_API_KEY)")
@@ -50,6 +50,7 @@ def validate_env() -> list[str]:
 def run_pipeline(
     since_date: Optional[str] = None,
     debug_html: bool = False,
+    force: bool = False,
 ) -> dict:
     """
     Run the full email → AI → DB pipeline.
@@ -61,6 +62,11 @@ def run_pipeline(
         debug_html: When True, the raw HTML of each email body is logged so you
                     can inspect the structure and build rule-based parsers.
                     Only use for a single short debug run — output is verbose.
+        force:      When True AND since_date is set, deletes processed_emails
+                    records for emails with email_date >= since_date before
+                    running, allowing already-processed emails to be re-ingested.
+                    Use this to recover from a failed run that marked emails as
+                    processed before extraction completed.
     """
     from dynamic_email_retriever import retrieve_pos_emails
     from pipeline_architecture import extract_pos_data_with_fallback
@@ -102,7 +108,7 @@ def run_pipeline(
 
     try:
         return _run_pipeline_inner(
-            supabase, since_date, debug_html,
+            supabase, since_date, debug_html, force,
             RULE_BASED_PROVIDERS, start,
             retrieve_pos_emails, extract_pos_data_with_fallback,
             POS_EXTRACTION_PROMPT, calculate_transaction_profit,
@@ -125,7 +131,7 @@ def run_pipeline(
 
 
 def _run_pipeline_inner(
-    supabase, since_date, debug_html,
+    supabase, since_date, debug_html, force,
     RULE_BASED_PROVIDERS, start,
     retrieve_pos_emails, extract_pos_data_with_fallback,
     POS_EXTRACTION_PROMPT, calculate_transaction_profit,
@@ -137,6 +143,22 @@ def _run_pipeline_inner(
     get_exhausted_emails, get_queue_summary,
 ) -> dict:
     """Inner pipeline — called by run_pipeline, wrapped in a crash-alert try/except."""
+
+    # ── Force-clear processed_emails for the date range ──────────
+    # When force=True and since_date is set, we delete processed_emails rows
+    # whose email_date falls on or after since_date. This lets the pipeline
+    # re-ingest emails that were marked processed before extraction completed
+    # (e.g. a run that crashed mid-way through after marking but before saving).
+    if force and since_date:
+        log.info(f"Force mode — clearing processed_emails records with email_date >= {since_date}")
+        try:
+            deleted = supabase.table("processed_emails").delete().gte(
+                "email_date", since_date
+            ).execute()
+            count = len(deleted.data) if deleted.data else 0
+            log.info(f"Force mode — cleared {count} processed_emails record(s)")
+        except Exception as exc:
+            log.warning(f"Force mode — could not clear processed_emails: {exc}")
 
     # ── Step 0: Process retry queue ───────────────────────────────
     # Run before fetching new emails so that off-peak retries resolve
@@ -248,6 +270,25 @@ def _run_pipeline_inner(
                         f"  AI fallback extracted {len(transactions)} transaction(s) "
                         f"via {ai_used}"
                     )
+
+                    # ── Adaptive schema learning (rule-based missed, AI succeeded) ──
+                    # Record what the AI learned so the guided prompt improves next run,
+                    # and flag that the rule-based parser may need updating.
+                    if transactions and provider_config:
+                        schema_hints = result.get("_schema_hints") or {}
+                        # Annotate with context so humans know why this was stored
+                        schema_hints["rule_based_failed"]     = True
+                        schema_hints["ai_recovered"]          = True
+                        schema_hints["ai_provider_succeeded"] = ai_used
+                        schema_hints["recovered_tx_count"]    = len(transactions)
+                        schema_hints["recovered_subject"]     = subject
+                        schema_hints["provider"]              = provider
+                        save_learned_schema(supabase, provider, schema_hints)
+                        log.info(
+                            f"  Adaptive learning: rule-based missed {len(transactions)} "
+                            f"transaction(s) — AI schema hints saved for '{provider}' "
+                            f"to improve future runs."
+                        )
                 else:
                     log.info(f"  Rule-based parser: {len(transactions)} transactions")
 
@@ -531,6 +572,7 @@ def server_mode() -> None:
 
         since_date: Optional[str] = None
         debug_html: bool          = False
+        force:      bool          = False
 
         try:
             import json as _json
@@ -545,6 +587,17 @@ def server_mode() -> None:
                 debug_html = True
                 log.info("debug_html=true received — raw HTML will be logged for this run")
 
+            if payload.get("force") is True:
+                if not since_date:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="force=true requires since_date to be set (safety guard)"
+                    )
+                force = True
+                log.info(f"Force mode requested — will clear processed_emails from {since_date}")
+
+        except HTTPException:
+            raise
         except (ValueError, Exception):
             raise HTTPException(status_code=400, detail="since_date must be YYYY-MM-DD format")
 
@@ -558,7 +611,7 @@ def server_mode() -> None:
 
         def _run_and_log():
             try:
-                run_pipeline(since_date, debug_html)
+                run_pipeline(since_date, debug_html, force)
             except Exception:
                 log.exception("Background pipeline raised an unhandled exception")
 
