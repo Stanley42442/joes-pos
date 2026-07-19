@@ -10,7 +10,7 @@ Requirements:
     pip install httpx
 
 Environment variables (set via direnv .envrc):
-    GEMINI_API_KEY       — Google AI Studio (free tier, 1M context window)
+    GEMINI_API_KEY       — Google AI Studio (used for both Gemma and Gemini models)
     GROQ_API_KEY         — Groq (free tier, very fast Llama inference)
     CEREBRAS_API_KEY     — Cerebras (free tier, fastest inference available)
 """
@@ -28,21 +28,35 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # AI Provider Registry
 #
-# Priority order: Gemini first (largest context — handles big PDFs), then
-# Groq (very fast, but content is truncated to fit its request size limit),
-# then Cerebras (fast free fallback, large context).
-#
-# All three have a free tier as of 2026. Together AI was removed — it is paid.
+# Priority order:
+#   1. Gemma 4 26B A4B IT  — Primary. 15,000 RPD free, same GEMINI_API_KEY,
+#                             same Google AI Studio endpoint. MoE model so only
+#                             4B params active per pass — fast and cheap.
+#   2. Gemini 3.1 Flash Lite — Secondary Google fallback. Actually on the free
+#                              tier (500 RPD, 15 RPM). Uses same GEMINI_API_KEY.
+#                              NOTE: Gemini 2.0 Flash is NOT on the free tier
+#                              (0/0 limits) — do not use it.
+#   3. Groq (Llama 3.3 70B) — Content truncated to 80K chars to avoid HTTP 413.
+#   4. Cerebras (Llama 3.3 70B) — Fast free fallback, 128K context.
 # ---------------------------------------------------------------------------
 AI_PROVIDERS = [
     {
-        "name":      "Gemini 2.0 Flash",
+        "name":      "Gemma 4 26B",
         "type":      "gemini",
-        "model":     "gemini-2.0-flash",
+        "model":     "gemma-4-26b-a4b-it",
         "env_key":   "GEMINI_API_KEY",
-        "base_url":  "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent",
-        "timeout":   120,   # large PDFs can take 60-90 s; 30 s was causing timeouts
-        "max_chars": None,  # 1M token context — no truncation needed
+        "base_url":  "https://generativelanguage.googleapis.com/v1beta/models/gemma-4-26b-a4b-it:generateContent",
+        "timeout":   120,   # large PDFs can take 60-90s
+        "max_chars": None,  # 256K token context — no truncation needed
+    },
+    {
+        "name":      "Gemini 3.1 Flash Lite",
+        "type":      "gemini",
+        "model":     "gemini-3.1-flash-lite",
+        "env_key":   "GEMINI_API_KEY",
+        "base_url":  "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
+        "timeout":   120,
+        "max_chars": None,
     },
     {
         "name":      "Groq (Llama 3.3 70B)",
@@ -62,7 +76,7 @@ AI_PROVIDERS = [
         "env_key":   "CEREBRAS_API_KEY",
         "base_url":  "https://api.cerebras.ai/v1/chat/completions",
         "timeout":   60,
-        "max_chars": None,  # 128 K context
+        "max_chars": None,  # 128K context
     },
 ]
 
@@ -75,6 +89,7 @@ ALLOWED_TYPES = {
     "AIRTIME", "DATA",
     "ELECTRICITY", "NEPA", "TV", "DSTV", "GOTV", "STARTIMES",
     "BETTING", "BILLS",
+    "INTERNAL",   # OWealth cycle, bank levies, USSD charges — zero profit
 }
 
 REQUIRED_TX_FIELDS = {"type", "amount", "status"}
@@ -152,7 +167,7 @@ def validate_json(raw_response: str) -> Optional[dict]:
 # API callers
 # ---------------------------------------------------------------------------
 def call_gemini(provider: dict, content: str, system_prompt: str) -> str:
-    """Call the Google Generative Language API (Gemini)."""
+    """Call the Google Generative Language API (Gemini or Gemma models)."""
     api_key = os.environ.get(provider["env_key"])
     if not api_key:
         raise ValueError(f"Environment variable '{provider['env_key']}' is not set.")
@@ -311,7 +326,7 @@ def extract_pos_data_with_fallback(email_data: dict, system_prompt: str) -> Opti
 
             if provider["type"] == "gemini":
                 raw_response = call_gemini(provider, full_content, system_prompt)
-            else:  # "openai_compat" covers Groq and Together AI
+            else:  # "openai_compat" covers Groq, Cerebras, etc.
                 raw_response = call_openai_compat(provider, full_content, system_prompt)
 
             parsed = validate_json(raw_response)
