@@ -31,26 +31,35 @@ log = logging.getLogger(__name__)
 # Shared: transaction-type mapping
 # ---------------------------------------------------------------------------
 DESCRIPTION_MAP = [
-    (r"owealth interest",                  "DEPOSIT",     "CREDIT"),
-    (r"auto-save to owealth",              "DEPOSIT",     "CREDIT"),
-    (r"owealth investment",                "DEPOSIT",     "CREDIT"),
-    (r"owealth withdrawal",                "WITHDRAWAL",  "DEBIT"),
-    (r"transfer (from|received)",          "TRANSFER",    "CREDIT"),
-    (r"transfer from (opay|bank)",         "TRANSFER",    "CREDIT"),
-    (r"transfer (to|sent|out)",            "TRANSFER",    "DEBIT"),
-    (r"transfer to (opay|bank)",           "TRANSFER",    "DEBIT"),
-    (r"inbound transfer",                  "TRANSFER",    "CREDIT"),
-    (r"outbound transfer",                 "TRANSFER",    "DEBIT"),
-    (r"reversal",                          "TRANSFER",    "CREDIT"),
-    (r"opay card payment",                 "WITHDRAWAL",  "DEBIT"),
-    (r"airtime",                           "AIRTIME",     "DEBIT"),
-    (r"mobiledata|mobile data|data bundle","DATA",        "DEBIT"),
-    (r"electricity|nepa|phcn|ikedc|ekedc", "ELECTRICITY", "DEBIT"),
-    (r"dstv|gotv|startimes|cable tv",      "TV",          "DEBIT"),
-    (r"bet9ja|sportybet|1xbet|betting",    "BETTING",     "DEBIT"),
-    (r"stamp duty",                        "BILLS",       "DEBIT"),
-    (r"vat on transfer",                   "BILLS",       "DEBIT"),
-    (r"ussd charge|outstanding ussd",      "BILLS",       "DEBIT"),
+    # ── OWealth internal mechanics (savings ↔ wallet cycling, NOT customer txns) ──
+    # These must come BEFORE the generic transfer/withdrawal patterns so they
+    # are matched first. All are marked INTERNAL so the profit calculator
+    # returns zero and the pipeline can skip or store-for-audit.
+    (r"owealth interest",                       "INTERNAL",    "CREDIT"),
+    (r"auto-save to owealth",                   "INTERNAL",    "CREDIT"),
+    (r"owealth investment",                      "INTERNAL",    "CREDIT"),
+    (r"owealth withdrawal",                      "INTERNAL",    "CREDIT"),  # savings→wallet funding
+    # ── Bank-imposed fees (Joe's own costs, not customer service fees) ──
+    (r"electronic money transfer levy",          "INTERNAL",    "DEBIT"),
+    (r"stamp duty",                              "INTERNAL",    "DEBIT"),
+    (r"vat on transfer",                         "INTERNAL",    "DEBIT"),
+    (r"ussd charge|outstanding ussd",            "INTERNAL",    "DEBIT"),
+    (r"virtual card issuance",                   "INTERNAL",    "DEBIT"),
+    (r"third.party merchant",                    "INTERNAL",    "DEBIT"),
+    (r"opay card payment",                       "INTERNAL",    "DEBIT"),
+    (r"reversal",                                "INTERNAL",    "CREDIT"),
+    # ── Genuine customer POS service transactions ──
+    (r"transfer (from|received)",                "TRANSFER",    "CREDIT"),
+    (r"transfer from (opay|bank)",               "TRANSFER",    "CREDIT"),
+    (r"transfer (to|sent|out)",                  "TRANSFER",    "DEBIT"),
+    (r"transfer to (opay|bank)",                 "TRANSFER",    "DEBIT"),
+    (r"inbound transfer",                        "TRANSFER",    "CREDIT"),
+    (r"outbound transfer",                       "TRANSFER",    "DEBIT"),
+    (r"airtime",                                 "AIRTIME",     "DEBIT"),
+    (r"mobiledata|mobile data|data bundle",      "DATA",        "DEBIT"),
+    (r"electricity|nepa|phcn|ikedc|ekedc",       "ELECTRICITY", "DEBIT"),
+    (r"dstv|gotv|startimes|cable tv",            "TV",          "DEBIT"),
+    (r"bet9ja|sportybet|1xbet|betting",          "BETTING",     "DEBIT"),
 ]
 
 

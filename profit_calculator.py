@@ -56,7 +56,7 @@ log = logging.getLogger(__name__)
 KNOWN_TYPES = {
     "WITHDRAWAL", "TRANSFER", "DEPOSIT",
     "AIRTIME", "DATA", "ELECTRICITY", "TV", "BETTING", "BILLS",
-    "REVERSAL", "UNKNOWN",
+    "INTERNAL", "REVERSAL", "UNKNOWN",
 }
 
 
@@ -273,6 +273,14 @@ def calculate_transaction_profit(
         customer_charge = amount * _get(settings, "bills_commission_percentage", 0)
         provider_fee    = 0.0
         method          = "commission_generic"
+
+    # ── Internal / bank-imposed (OWealth cycle, levies, USSD fees) ──────
+    # These are Joe's own account mechanics or bank charges — NOT customer
+    # service fees. Always zero profit so they don't inflate earnings.
+    elif t == "INTERNAL":
+        customer_charge = 0.0
+        provider_fee    = 0.0
+        method          = "internal"
 
     # ── Reversals (always zero profit — money goes back) ─────────
     elif t == "REVERSAL":
