@@ -81,7 +81,7 @@ supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 # The candidate pool fetched from IMAP is uncapped; we skip already-processed
 # emails via the two-layer check before the cap is ever applied.
 SAFETY_CAP_NORMAL   = 50
-SAFETY_CAP_BACKFILL = 500
+SAFETY_CAP_BACKFILL = 100  # lowered from 500: retriever loads all emails into RAM before returning, 100 is safe on 512MB Render even with large PDFs; subsequent runs pick up via processed_emails dedup
 
 # ---------------------------------------------------------------------------
 # Supported attachment MIME types → internal label

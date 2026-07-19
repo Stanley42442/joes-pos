@@ -29,26 +29,19 @@ log = logging.getLogger(__name__)
 # AI Provider Registry
 #
 # Priority order:
-#   1. Gemma 4 26B A4B IT  — Primary. 15,000 RPD free, same GEMINI_API_KEY,
-#                             same Google AI Studio endpoint. MoE model so only
-#                             4B params active per pass — fast and cheap.
-#   2. Gemini 3.1 Flash Lite — Secondary Google fallback. Actually on the free
-#                              tier (500 RPD, 15 RPM). Uses same GEMINI_API_KEY.
+#   1. Gemini 3.1 Flash Lite — Primary. 500 RPD, 15 RPM free tier. Fast and
+#                              reliable for structured JSON extraction. Uses
+#                              GEMINI_API_KEY (Google AI Studio).
+#                              NOTE: Gemma 4 26B was primary but returns HTTP 200
+#                              with empty text on financial content (safety filter).
+#                              Removed from chain — wastes 30s per email.
 #                              NOTE: Gemini 2.0 Flash is NOT on the free tier
 #                              (0/0 limits) — do not use it.
-#   3. Groq (Llama 3.3 70B) — Content truncated to 80K chars to avoid HTTP 413.
-#   4. Cerebras (Llama 3.3 70B) — Fast free fallback, 128K context.
+#   2. Groq (Llama 3.3 70B) — 500 RPD, 30 RPM. Content truncated to 80K chars
+#                              to avoid HTTP 413.
+#   3. Cerebras (Llama 3.3 70B) — Fast free fallback, 128K context.
 # ---------------------------------------------------------------------------
 AI_PROVIDERS = [
-    {
-        "name":      "Gemma 4 26B",
-        "type":      "gemini",
-        "model":     "gemma-4-26b-a4b-it",
-        "env_key":   "GEMINI_API_KEY",
-        "base_url":  "https://generativelanguage.googleapis.com/v1beta/models/gemma-4-26b-a4b-it:generateContent",
-        "timeout":   120,   # large PDFs can take 60-90s
-        "max_chars": None,  # 256K token context — no truncation needed
-    },
     {
         "name":      "Gemini 3.1 Flash Lite",
         "type":      "gemini",
