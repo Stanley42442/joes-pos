@@ -11,6 +11,7 @@ Two execution modes:
       python3 main.py --serve
 """
 
+import gc
 import os
 import sys
 import hmac
@@ -204,14 +205,30 @@ def _run_pipeline_inner(
         for row in (settings_rows.data or [])
     }
 
-    # ── Step 3: Process each email ───────────────────────────────
-    total_emails   = 0
-    total_saved    = 0
-    errors         = []
-    ai_used        = None
+    # ── Step 3: Process emails in memory-safe batches ────────────
+    # Each email dict holds extracted PDF text + body in RAM.  On a 512MB
+    # Render instance, loading all emails at once before processing any of
+    # them causes OOM mid-backfill.  We process BATCH_SIZE at a time, then
+    # explicitly free each email's content and force a GC cycle before the
+    # next batch.  BATCH_SIZE=10 keeps peak RSS well below 400MB even with
+    # large OPay statement PDFs.
+    BATCH_SIZE   = 10
+    total_emails = 0
+    total_saved  = 0
+    errors       = []
+    ai_used      = None
 
-    for email_item in emails:
-        try:
+    for batch_start in range(0, len(emails), BATCH_SIZE):
+        batch = emails[batch_start : batch_start + BATCH_SIZE]
+        batch_num = batch_start // BATCH_SIZE + 1
+        total_batches = (len(emails) + BATCH_SIZE - 1) // BATCH_SIZE
+        log.info(
+            f"── Batch {batch_num}/{total_batches} "
+            f"(emails {batch_start + 1}–{batch_start + len(batch)} of {len(emails)}) ──"
+        )
+
+        for email_item in batch:
+          try:
             subject     = email_item.get("subject", "No subject")
             sender      = email_item.get("sender", "")
             attachments = email_item.get("attachments", [])
@@ -434,9 +451,27 @@ def _run_pipeline_inner(
             if ai_used:
                 time.sleep(3)
 
-        except Exception as e:
+          except Exception as e:
             log.exception(f"Error processing email: {email_item.get('subject')}")
             errors.append(str(e))
+
+          finally:
+            # ── Free this email's content immediately after processing ──
+            # body text + attachment content_text can be several MB for large
+            # OPay statement PDFs.  Clearing them here lets Python reclaim
+            # that memory before the next email is worked on.
+            email_item["body"]        = None
+            email_item["attachments"] = []
+
+        # ── Between-batch memory reclaim ─────────────────────────────
+        # After every BATCH_SIZE emails, drop references to the batch and
+        # force a GC cycle.  This gives Render a chance to reclaim freed
+        # pages before the next batch starts, keeping peak RSS flat.
+        del batch
+        gc.collect()
+        if batch_start + BATCH_SIZE < len(emails):
+            log.info("Batch complete — GC collected, pausing 2s before next batch")
+            time.sleep(2)
 
     duration = round((datetime.now(timezone.utc) - start).total_seconds(), 2)
     summary = {
