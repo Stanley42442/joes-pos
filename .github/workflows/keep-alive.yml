@@ -35,9 +35,6 @@ jobs:
 
     steps:
       # ── Supabase ──────────────────────────────────────────────────
-      # A real REST API hit is the only thing that resets Supabase's
-      # inactivity timer. We query one row from app_settings — lightweight
-      # but counts as genuine project activity.
       - name: Ping Supabase
         run: |
           HTTP=$(curl -s -o /tmp/sb_body.txt -w "%{http_code}" \
@@ -51,8 +48,6 @@ jobs:
           fi
 
       # ── Render ────────────────────────────────────────────────────
-      # /health accepts GET and HEAD with no auth.
-      # Render cold-starts take ~30 s, so we give it 45 s.
       - name: Ping Render
         run: |
           HTTP=$(curl -s -o /tmp/render_body.txt -w "%{http_code}" \
@@ -64,18 +59,44 @@ jobs:
             echo "::warning::Render returned $HTTP — backend may be starting up (retry manually if needed)"
           fi
 
-      # ── Vercel ───────────────────────────────────────────────────
-      # HEAD is enough — just checking the deployment is live.
+      # ── Vercel ────────────────────────────────────────────────────
+      # Using GET + -L (follow redirects) instead of -X HEAD to avoid
+      # curl exit code 18 caused by HEAD/Content-Length mismatch on Vercel.
       - name: Ping Vercel
+        env:
+          FRONTEND_URL: ${{ secrets.FRONTEND_URL }}
         run: |
-          HTTP=$(curl -s -o /dev/null -w "%{http_code}" \
-            --max-time 15 \
-            -X HEAD \
-            "${{ secrets.FRONTEND_URL }}")
-          echo "Vercel → HTTP $HTTP"
-          if [ "$HTTP" != "200" ] && [ "$HTTP" != "308" ]; then
-            echo "::warning::Vercel returned $HTTP"
+          set +e
+
+          if [ -z "$FRONTEND_URL" ]; then
+            echo "::error::FRONTEND_URL secret is not configured"
+            exit 1
           fi
+
+          HTTP=$(curl -sS -L \
+            --max-time 30 \
+            --retry 3 \
+            --retry-delay 5 \
+            -o /dev/null \
+            -w "%{http_code}" \
+            "$FRONTEND_URL")
+          CURL_STATUS=$?
+
+          echo "Vercel → HTTP $HTTP (curl status $CURL_STATUS)"
+
+          if [ "$CURL_STATUS" -ne 0 ]; then
+            echo "::warning::Vercel request failed at the transport level (curl $CURL_STATUS)"
+            exit 0
+          fi
+
+          case "$HTTP" in
+            2??|3??)
+              echo "Vercel is reachable"
+              ;;
+            *)
+              echo "::warning::Vercel returned HTTP $HTTP"
+              ;;
+          esac
 
       # ── Summary ───────────────────────────────────────────────────
       - name: Done
