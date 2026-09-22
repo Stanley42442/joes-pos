@@ -146,10 +146,6 @@ def _run_pipeline_inner(
     """Inner pipeline — called by run_pipeline, wrapped in a crash-alert try/except."""
 
     # ── Force-clear processed_emails for the date range ──────────
-    # When force=True and since_date is set, we delete processed_emails rows
-    # whose email_date falls on or after since_date. This lets the pipeline
-    # re-ingest emails that were marked processed before extraction completed
-    # (e.g. a run that crashed mid-way through after marking but before saving).
     if force and since_date:
         log.info(f"Force mode — clearing processed_emails records with email_date >= {since_date}")
         try:
@@ -162,8 +158,6 @@ def _run_pipeline_inner(
             log.warning(f"Force mode — could not clear processed_emails: {exc}")
 
     # ── Step 0: Process retry queue ───────────────────────────────
-    # Run before fetching new emails so that off-peak retries resolve
-    # as early as possible. Uses the same AI waterfall as normal extraction.
     log.info("Step 0 — Processing retry queue...")
     settings_rows_pre = supabase.table("provider_settings").select("*").execute()
     settings_pre      = {r["provider_name"].lower(): r for r in (settings_rows_pre.data or [])}
@@ -198,20 +192,26 @@ def _run_pipeline_inner(
             "message": "No new settlement emails found",
         }
 
-    # ── Step 2: Load provider settings once ──────────────────────
+    # ── Step 2: Load provider settings + global app settings ─────
     settings_rows = supabase.table("provider_settings").select("*").execute()
     settings_by_provider = {
         row["provider_name"].lower(): row
         for row in (settings_rows.data or [])
     }
 
+    # Global charges (VAT, stamp duty) — editable by Joe from the dashboard.
+    # Stored as text in app_settings; profit_calculator._get() handles the cast.
+    app_settings_rows = supabase.table("app_settings").select("*").execute()
+    global_settings = {
+        row["key"]: row["value"]
+        for row in (app_settings_rows.data or [])
+    }
+    log.info(
+        f"Step 2 complete — {len(settings_by_provider)} provider(s) loaded, "
+        f"{len(global_settings)} app setting(s) loaded"
+    )
+
     # ── Step 3: Process emails in memory-safe batches ────────────
-    # Each email dict holds extracted PDF text + body in RAM.  On a 512MB
-    # Render instance, loading all emails at once before processing any of
-    # them causes OOM mid-backfill.  We process BATCH_SIZE at a time, then
-    # explicitly free each email's content and force a GC cycle before the
-    # next batch.  BATCH_SIZE=10 keeps peak RSS well below 400MB even with
-    # large OPay statement PDFs.
     BATCH_SIZE   = 10
     total_emails = 0
     total_saved  = 0
@@ -234,14 +234,13 @@ def _run_pipeline_inner(
             attachments = email_item.get("attachments", [])
             log.info(f"Processing email: {subject}")
 
-            # ── Look up provider config from the dynamic registry ─────────
             provider_config  = get_provider_by_sender(supabase, sender)
             provider         = provider_config["name"] if provider_config else _detect_provider(sender, settings_by_provider)
             parsing_strategy = (provider_config or {}).get("parsing_strategy", "email_body")
 
             log.info(f"  Provider: {provider or 'unknown'} | Strategy: {parsing_strategy}")
 
-            # ── Route 1: Webhook-only provider — skip email entirely ───────
+            # ── Route 1: Webhook-only provider ────────────────────────────
             if parsing_strategy == "webhook":
                 log.info(f"  Skipping email — {provider} uses webhook for real-time data")
                 continue
@@ -258,9 +257,6 @@ def _run_pipeline_inner(
                         f"  Rule-based parser returned 0 transactions for '{subject}' "
                         f"— falling back to AI extraction"
                     )
-                    # Fall through to AI extraction below rather than giving up.
-                    # This handles statement formats the rule-based parser doesn't
-                    # recognise yet (e.g. account-statement PDFs vs Transaction Reports).
                     smart_prompt, is_discovery = build_smart_prompt(POS_EXTRACTION_PROMPT, provider_config)
                     result = extract_pos_data_with_fallback(email_item, smart_prompt)
                     if result is None:
@@ -288,12 +284,8 @@ def _run_pipeline_inner(
                         f"via {ai_used}"
                     )
 
-                    # ── Adaptive schema learning (rule-based missed, AI succeeded) ──
-                    # Record what the AI learned so the guided prompt improves next run,
-                    # and flag that the rule-based parser may need updating.
                     if transactions and provider_config:
                         schema_hints = result.get("_schema_hints") or {}
-                        # Annotate with context so humans know why this was stored
                         schema_hints["rule_based_failed"]     = True
                         schema_hints["ai_recovered"]          = True
                         schema_hints["ai_provider_succeeded"] = ai_used
@@ -309,17 +301,11 @@ def _run_pipeline_inner(
                 else:
                     log.info(f"  Rule-based parser: {len(transactions)} transactions")
 
-            # ── Route 3: AI extraction (all other providers / strategies) ──
-            # This covers:
-            #   • email_body providers (AI reads the body text)
-            #   • attachment providers without a rule-based parser yet
-            #     (attachment text is already embedded in email_item by the retriever)
-            #   • new/unknown providers — AI discovers the schema automatically
+            # ── Route 3: AI extraction ────────────────────────────────────
             else:
                 smart_prompt, is_discovery = build_smart_prompt(POS_EXTRACTION_PROMPT, provider_config)
                 result = extract_pos_data_with_fallback(email_item, smart_prompt)
                 if result is None:
-                    # All AI providers failed — queue for off-peak retry
                     errors.append(f"AI extraction failed for: {subject}")
                     queue_failed_email(
                         supabase, email_item, provider,
@@ -340,13 +326,10 @@ def _run_pipeline_inner(
                 transactions = result.get("transactions", [])
                 ai_used = result.get("_meta", {}).get("extracted_by", ai_used)
 
-                # ── Schema learning ───────────────────────────────────────
                 if provider_config:
                     if is_discovery:
-                        # First extraction — check if AI returned schema hints
                         schema_hints = result.get("_schema_hints")
                         if schema_hints and isinstance(schema_hints, dict):
-                            # Enrich with provider metadata before storing
                             schema_hints["provider"] = provider
                             save_learned_schema(supabase, provider, schema_hints)
                             log.info(
@@ -359,13 +342,11 @@ def _run_pipeline_inner(
                                 f"Will retry on next email."
                             )
                     else:
-                        # Subsequent extraction — just bump the sample counter
                         existing_schema = provider_config.get("learned_schema") or {}
                         if existing_schema:
                             increment_schema_sample_count(supabase, provider, existing_schema)
 
-
-            # ── Update the processed_emails row (upsert — idempotent) ─────
+            # ── Update the processed_emails row ───────────────────────────
             email_row = supabase.table("processed_emails").upsert({
                 "message_id":        email_item["message_id"],
                 "sender_email":      email_item.get("sender"),
@@ -381,7 +362,6 @@ def _run_pipeline_inner(
 
             processed_email_id = email_row.data[0]["id"]
 
-            # Get settings for this provider
             settings = settings_by_provider.get(provider or "")
 
             saved = 0
@@ -405,6 +385,7 @@ def _run_pipeline_inner(
                         amount=float(tx.get("amount", 0)),
                         transaction_type=tx.get("type", "UNKNOWN"),
                         settings=settings,
+                        global_settings=global_settings,
                     )
 
                 direction_raw = tx.get("direction")
@@ -430,9 +411,6 @@ def _run_pipeline_inner(
                     "raw_data":              tx,
                 })
 
-            # ── Single batched upsert — one HTTP round-trip for all rows ──
-            # Supabase PostgREST accepts arrays; chunk at 500 rows to stay
-            # within request-size limits for very large statement imports.
             CHUNK = 500
             for i in range(0, len(rows_to_insert), CHUNK):
                 chunk = rows_to_insert[i:i + CHUNK]
@@ -447,7 +425,6 @@ def _run_pipeline_inner(
             total_saved  += saved
             total_emails += 1
             log.info(f"Email processed — {saved} transaction(s) saved")
-            # Only sleep for AI-processed emails (rate-limit guard for Groq/Gemini)
             if ai_used:
                 time.sleep(3)
 
@@ -456,17 +433,9 @@ def _run_pipeline_inner(
             errors.append(str(e))
 
           finally:
-            # ── Free this email's content immediately after processing ──
-            # body text + attachment content_text can be several MB for large
-            # OPay statement PDFs.  Clearing them here lets Python reclaim
-            # that memory before the next email is worked on.
             email_item["body"]        = None
             email_item["attachments"] = []
 
-        # ── Between-batch memory reclaim ─────────────────────────────
-        # After every BATCH_SIZE emails, drop references to the batch and
-        # force a GC cycle.  This gives Render a chance to reclaim freed
-        # pages before the next batch starts, keeping peak RSS flat.
         del batch
         gc.collect()
         if batch_start + BATCH_SIZE < len(emails):
@@ -486,9 +455,6 @@ def _run_pipeline_inner(
 
     _record_pipeline_run(supabase, summary["status"], summary)
 
-    # ── Post-run: alert on exhausted retry queue ──────────────────
-    # Emails that have hit MAX_ATTEMPTS need a developer's eye —
-    # they may need a rule-based parser, a manual DB fix, or provider outreach.
     try:
         exhausted = get_exhausted_emails(supabase)
         if exhausted:
@@ -552,6 +518,16 @@ def _verify_signature(body: bytes, header_value: Optional[str]) -> bool:
         secret.encode(), body, hashlib.sha256
     ).hexdigest()
     return hmac.compare_digest(expected, header_value)
+
+
+def _load_global_settings(supabase_client) -> dict:
+    """Fetch app_settings and return as a flat {key: value} dict."""
+    try:
+        rows = supabase_client.table("app_settings").select("*").execute()
+        return {row["key"]: row["value"] for row in (rows.data or [])}
+    except Exception as exc:
+        log.warning(f"Could not load app_settings — using calculator defaults: {exc}")
+        return {}
 
 
 # ── CLI mode ──────────────────────────────────────────────────────
@@ -638,10 +614,6 @@ def server_mode() -> None:
 
         log.info(f"Pipeline triggered via webhook at {datetime.now(timezone.utc).isoformat()}")
 
-        # Run the pipeline in a background thread so we can return 202 immediately.
-        # This is critical: Vercel's serverless function freezes as soon as it
-        # receives a response, so if we blocked here for 30-120 seconds the Vercel
-        # fetch would time out and the pipeline would never start.
         loop = asyncio.get_event_loop()
 
         def _run_and_log():
@@ -661,13 +633,6 @@ def server_mode() -> None:
             },
         )
 
-
-    # ── Retry queue endpoint ──────────────────────────────────────────────────
-    # Processes all emails currently due for retry.
-    # Called automatically at the start of every /run, but can also be triggered
-    # directly for immediate processing (e.g. after an AI outage clears).
-    #
-    # curl -X POST https://joes-pos.onrender.com/retry
     @app.post("/retry")
     async def trigger_retry(request: Request):
         body = await request.body()
@@ -687,10 +652,6 @@ def server_mode() -> None:
         result = await loop.run_in_executor(None, lambda: _prq(_supabase, settings))
         return {"status": "ok", **result}
 
-    # ── Moniepoint real-time webhook ──────────────────────────────────────────
-    # Register https://joes-pos.onrender.com/moniepoint/webhook in your
-    # Moniepoint dashboard (Settings → Notifications → Webhook URL).
-    # Store your Moniepoint webhook secret as MONIEPOINT_WEBHOOK_SECRET in Render.
     @app.post("/moniepoint/webhook")
     async def moniepoint_webhook(request: Request):
         import json as _json, hashlib, hmac as _hmac
@@ -698,7 +659,6 @@ def server_mode() -> None:
         body = await request.body()
         log.info(f"Moniepoint webhook received — {len(body)} bytes")
 
-        # Signature verification
         mp_secret = os.environ.get("MONIEPOINT_WEBHOOK_SECRET", "")
         if mp_secret:
             sig_header = request.headers.get("x-moniepoint-signature", "")
@@ -716,10 +676,8 @@ def server_mode() -> None:
 
         log.info(f"Moniepoint raw payload: {_json.dumps(payload)}")
 
-        # Moniepoint wraps in a "data" key; handle both flat and nested shapes
         data = payload.get("data", payload)
 
-        # Field mapping — covers known Moniepoint field name variants
         raw_ref    = (data.get("transactionReference") or data.get("reference")
                       or data.get("rrn") or data.get("id", ""))
         raw_amt    = float(data.get("amount") or data.get("transactionAmount") or 0)
@@ -751,16 +709,22 @@ def server_mode() -> None:
         except Exception:
             tx_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-        # Profit calculation
         from supabase import create_client as _create_client
+        from profit_calculator import calculate_transaction_profit as _calc_profit
+
         _supabase = _create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"])
-        settings_rows = _supabase.table("provider_settings").select("*").execute()
-        settings_by_prov = {r["provider"]: r for r in (settings_rows.data or [])}
-        settings = settings_by_prov.get("moniepoint") or settings_by_prov.get("")
+
+        settings_rows    = _supabase.table("provider_settings").select("*").execute()
+        settings_by_prov = {r["provider_name"].lower(): r for r in (settings_rows.data or [])}
+        settings         = settings_by_prov.get("moniepoint")
+        global_settings  = _load_global_settings(_supabase)
 
         if settings and status_ok:
-            profit_data = calculate_transaction_profit(
-                amount=raw_amt, transaction_type=tx_type, settings=settings,
+            profit_data = _calc_profit(
+                amount=raw_amt,
+                transaction_type=tx_type,
+                settings=settings,
+                global_settings=global_settings,
             )
         else:
             profit_data = {"customer_charge": 0.0, "provider_fee": 0.0,
@@ -794,13 +758,6 @@ def server_mode() -> None:
         )
         return {"status": "ok", "reference": raw_ref, "saved": bool(result.data)}
 
-    # ── Manual statement upload ──────────────────────────────────────────────
-    # Accepts a locally-downloaded OPay PDF or Excel statement and parses it
-    # directly into the transactions table — no email required.
-    #
-    # curl -X POST https://joes-pos.onrender.com/upload-statement \
-    #   -H "x-webhook-signature: <sig>" \
-    #   -F "file=@/path/to/statement.pdf"
     @app.post("/upload-statement")
     async def upload_statement(
         request: Request,
@@ -811,7 +768,6 @@ def server_mode() -> None:
 
         body = await request.body()
         if not _verify_signature(body or b"", x_webhook_signature):
-            # For multipart, body is not the file — use a simpler secret header check
             secret = os.environ.get("PIPELINE_WEBHOOK_SECRET", "")
             if secret and x_webhook_signature != f"Bearer {secret}":
                 raise HTTPException(status_code=401, detail="Invalid signature")
@@ -826,12 +782,11 @@ def server_mode() -> None:
         ext        = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
 
         from opay_statement_parser import parse_opay_pdf, parse_opay_excel
-        from profit_calculator import calculate_transaction_profit
+        from profit_calculator import calculate_transaction_profit as _calc_profit
         from supabase import create_client as _sc
 
         _supabase = _sc(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"])
 
-        # Parse based on file type
         if ext == "pdf":
             log.info(f"Manual upload: parsing PDF '{filename}' ({len(file_bytes)} bytes)")
             transactions = parse_opay_pdf(file_bytes)
@@ -844,7 +799,6 @@ def server_mode() -> None:
                 detail=f"Unsupported file type '.{ext}' — upload a .pdf or .xlsx statement"
             )
 
-        # Free memory now that parsing is done
         del file_bytes
         gc.collect()
 
@@ -859,10 +813,10 @@ def server_mode() -> None:
 
         log.info(f"Manual upload: {len(transactions)} transactions parsed from '{filename}'")
 
-        # Fetch provider settings for profit calculation
         settings_rows    = _supabase.table("provider_settings").select("*").execute()
         settings_by_prov = {r["provider_name"].lower(): r for r in (settings_rows.data or [])}
         settings         = settings_by_prov.get("opay")
+        global_settings  = _load_global_settings(_supabase)
 
         rows_to_insert = []
         for tx in transactions:
@@ -871,10 +825,11 @@ def server_mode() -> None:
                 continue
 
             profit_data = (
-                calculate_transaction_profit(
+                _calc_profit(
                     amount=float(tx.get("amount", 0)),
                     transaction_type=tx.get("type", "UNKNOWN"),
                     settings=settings,
+                    global_settings=global_settings,
                 )
                 if settings else
                 {"customer_charge": 0.0, "provider_fee": 0.0,

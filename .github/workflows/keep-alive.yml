@@ -1,0 +1,82 @@
+# ──────────────────────────────────────────────────────────────────
+# Keep Services Alive
+# ──────────────────────────────────────────────────────────────────
+# Pings Supabase, Render, and Vercel every 3 days so none of them
+# pause from inactivity.
+#
+# Why this exists:
+#   - Supabase free tier pauses after 7 days of no inbound API requests.
+#     pg_cron inside Supabase doesn't count — it must be an external hit.
+#   - Render free tier spins down after ~15 min idle (UptimeRobot already
+#     handles this, but this adds a belt-and-braces layer).
+#   - Vercel doesn't pause, but a hit keeps the edge cache warm.
+#
+# Required GitHub Secrets (repo → Settings → Secrets → Actions):
+#   SUPABASE_URL       https://ubddiadohqaociiyfvnb.supabase.co
+#   SUPABASE_ANON_KEY  your anon/public key (Dashboard → Settings → API)
+#   BACKEND_URL        your Render app URL  (e.g. https://joes-pos.onrender.com)
+#   FRONTEND_URL       your Vercel URL      (e.g. https://joes-pos.vercel.app)
+# ──────────────────────────────────────────────────────────────────
+
+name: Keep Services Alive
+
+on:
+  schedule:
+    # Every 3 days at 05:00 UTC (06:00 WAT) — well inside the 7-day window
+    - cron: '0 5 */3 * *'
+  # Allow manual trigger from GitHub Actions tab for testing
+  workflow_dispatch:
+
+jobs:
+  ping:
+    name: Ping all services
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      # ── Supabase ──────────────────────────────────────────────────
+      # A real REST API hit is the only thing that resets Supabase's
+      # inactivity timer. We query one row from app_settings — lightweight
+      # but counts as genuine project activity.
+      - name: Ping Supabase
+        run: |
+          HTTP=$(curl -s -o /tmp/sb_body.txt -w "%{http_code}" \
+            -H "apikey: ${{ secrets.SUPABASE_ANON_KEY }}" \
+            -H "Authorization: Bearer ${{ secrets.SUPABASE_ANON_KEY }}" \
+            "${{ secrets.SUPABASE_URL }}/rest/v1/app_settings?select=key&limit=1")
+          echo "Supabase → HTTP $HTTP"
+          cat /tmp/sb_body.txt
+          if [ "$HTTP" != "200" ]; then
+            echo "::warning::Supabase returned $HTTP — project may be paused or anon key is wrong"
+          fi
+
+      # ── Render ────────────────────────────────────────────────────
+      # /health accepts GET and HEAD with no auth.
+      # Render cold-starts take ~30 s, so we give it 45 s.
+      - name: Ping Render
+        run: |
+          HTTP=$(curl -s -o /tmp/render_body.txt -w "%{http_code}" \
+            --max-time 45 \
+            "${{ secrets.BACKEND_URL }}/health")
+          echo "Render → HTTP $HTTP"
+          cat /tmp/render_body.txt
+          if [ "$HTTP" != "200" ]; then
+            echo "::warning::Render returned $HTTP — backend may be starting up (retry manually if needed)"
+          fi
+
+      # ── Vercel ───────────────────────────────────────────────────
+      # HEAD is enough — just checking the deployment is live.
+      - name: Ping Vercel
+        run: |
+          HTTP=$(curl -s -o /dev/null -w "%{http_code}" \
+            --max-time 15 \
+            -X HEAD \
+            "${{ secrets.FRONTEND_URL }}")
+          echo "Vercel → HTTP $HTTP"
+          if [ "$HTTP" != "200" ] && [ "$HTTP" != "308" ]; then
+            echo "::warning::Vercel returned $HTTP"
+          fi
+
+      # ── Summary ───────────────────────────────────────────────────
+      - name: Done
+        run: echo "Keep-alive complete — $(date -u '+%Y-%m-%d %H:%M UTC')"

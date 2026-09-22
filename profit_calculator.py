@@ -44,6 +44,18 @@ VAS (commission from provider — stored as decimals, e.g. 0.005 = 0.5%):
     tv_commission_percentage
     betting_commission_percentage
     bills_commission_percentage
+
+──────────────────────────────────────────────────────────────────
+Global charges (from app_settings, passed as global_settings):
+──────────────────────────────────────────────────────────────────
+Applied to every TRANSFER regardless of provider:
+    transfer_vat_rate             VAT on bank's service fee (default 0.075 = 7.5%)
+    transfer_stamp_duty_flat      Flat ₦ stamp duty (default 50)
+    transfer_stamp_duty_threshold Min transfer amount that triggers stamp duty (default 10000)
+
+These default to current Nigerian standard rates when global_settings
+is not supplied (e.g. retry_manager calling without a DB fetch).
+Joe can update them from the dashboard if the government changes the rates.
 """
 
 import logging
@@ -54,8 +66,13 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 KNOWN_TYPES = {
-    "WITHDRAWAL", "TRANSFER", "DEPOSIT",
-    "AIRTIME", "DATA", "ELECTRICITY", "TV", "BETTING", "BILLS",
+    "WITHDRAWAL",
+    "TRANSFER",
+    "DEPOSIT",
+    "AIRTIME", "DATA",
+    "ELECTRICITY", "NEPA",
+    "TV", "DSTV", "GOTV", "STARTIMES",
+    "BETTING", "BILLS",
     "INTERNAL", "REVERSAL", "UNKNOWN",
 }
 
@@ -70,7 +87,9 @@ def _round(value: float) -> float:
 
 
 def _get(settings: dict, key: str, default: float = 0.0) -> float:
-    """Safely fetch a numeric setting, falling back to default if missing/None."""
+    """Safely fetch a numeric setting, falling back to default if missing/None.
+    Handles values stored as strings (e.g. from app_settings key-value table).
+    """
     val = settings.get(key)
     if val is None:
         return default
@@ -162,9 +181,19 @@ def calculate_transaction_profit(
     amount: float,
     transaction_type: str,
     settings: dict[str, Any],
+    global_settings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Calculate profit breakdown for one transaction.
+
+    Args:
+        amount:           Transaction amount in ₦.
+        transaction_type: One of the types in KNOWN_TYPES.
+        settings:         Row from provider_settings for this provider.
+        global_settings:  Rows from app_settings as {key: value}.
+                          Used for government-mandated transfer charges
+                          (VAT, stamp duty). Falls back to current Nigerian
+                          standard rates when None (e.g. retry_manager calls).
 
     Returns a dict with:
         type, amount, customer_charge, provider_fee,
@@ -217,6 +246,28 @@ def calculate_transaction_profit(
                 "transfer_provider_fee",
             )
             method = "flat"
+
+        # ── Government-mandated transfer charges ──────────────────
+        # VAT is charged by the bank on their service fee.
+        # Stamp duty is a flat CBN-mandated deduction on transfers >= threshold.
+        # Both reduce Joe's actual profit on every transfer.
+        #
+        # Falls back to current Nigerian standard rates when global_settings
+        # is not provided (e.g. retry_manager calls) so profit is always
+        # calculated correctly even without a DB fetch.
+        gs              = global_settings or {}
+        vat_rate        = _get(gs, "transfer_vat_rate",             0.075)
+        stamp_flat      = _get(gs, "transfer_stamp_duty_flat",      50.0)
+        stamp_threshold = _get(gs, "transfer_stamp_duty_threshold", 10000.0)
+
+        vat_amount   = provider_fee * vat_rate
+        stamp_duty   = stamp_flat if amount >= stamp_threshold else 0.0
+        provider_fee = provider_fee + vat_amount + stamp_duty
+
+        if vat_amount > 0 and stamp_duty > 0:
+            method = f"{method}+vat+stamp_duty"
+        elif vat_amount > 0:
+            method = f"{method}+vat"
 
     # ── Deposits ─────────────────────────────────────────────────
     elif t == "DEPOSIT":
@@ -274,9 +325,11 @@ def calculate_transaction_profit(
         provider_fee    = 0.0
         method          = "commission_generic"
 
-    # ── Internal / bank-imposed (OWealth cycle, levies, USSD fees) ──────
-    # These are Joe's own account mechanics or bank charges — NOT customer
-    # service fees. Always zero profit so they don't inflate earnings.
+    # ── Internal / bank-imposed ───────────────────────────────────
+    # Joe's own account mechanics: OWealth interest/sweeps, personal
+    # transfers to his own accounts, levies, USSD fees, etc.
+    # NOT a customer service — always zero profit so they don't
+    # inflate his earnings figures.
     elif t == "INTERNAL":
         customer_charge = 0.0
         provider_fee    = 0.0
@@ -323,6 +376,7 @@ def calculate_transaction_profit(
 def calculate_daily_summary(
     transactions: list[dict[str, Any]],
     settings_by_provider: dict[str, dict[str, Any]],
+    global_settings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Process a full day's extracted transactions and produce:
@@ -357,6 +411,7 @@ def calculate_daily_summary(
             float(tx.get("amount", 0)),
             tx.get("type", "UNKNOWN"),
             settings,
+            global_settings=global_settings,
         )
 
         # ── Per-terminal accumulation ──────────────────────────────
