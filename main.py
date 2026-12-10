@@ -510,8 +510,8 @@ def _record_pipeline_run(supabase, status: str, result: dict) -> None:
 def _verify_signature(body: bytes, header_value: Optional[str]) -> bool:
     secret = os.environ.get("PIPELINE_WEBHOOK_SECRET", "")
     if not secret:
-        log.warning("PIPELINE_WEBHOOK_SECRET not set — skipping signature check")
-        return True
+        log.error("PIPELINE_WEBHOOK_SECRET is not configured — rejecting protected request")
+        return False
     if not header_value:
         return False
     expected = "sha256=" + hmac.new(
@@ -660,14 +660,15 @@ def server_mode() -> None:
         log.info(f"Moniepoint webhook received — {len(body)} bytes")
 
         mp_secret = os.environ.get("MONIEPOINT_WEBHOOK_SECRET", "")
-        if mp_secret:
-            sig_header = request.headers.get("x-moniepoint-signature", "")
-            expected   = _hmac.new(mp_secret.encode(), body, hashlib.sha256).hexdigest()
-            if not _hmac.compare_digest(sig_header, expected):
-                log.warning("Moniepoint webhook: invalid signature — rejected")
-                raise HTTPException(status_code=401, detail="Invalid signature")
-        else:
-            log.warning("MONIEPOINT_WEBHOOK_SECRET not set — skipping sig check")
+        if not mp_secret:
+            log.error("MONIEPOINT_WEBHOOK_SECRET is not configured — rejecting webhook")
+            raise HTTPException(status_code=503, detail="Webhook authentication is not configured")
+
+        sig_header = request.headers.get("x-moniepoint-signature", "")
+        expected   = _hmac.new(mp_secret.encode(), body, hashlib.sha256).hexdigest()
+        if not _hmac.compare_digest(sig_header, expected):
+            log.warning("Moniepoint webhook: invalid signature — rejected")
+            raise HTTPException(status_code=401, detail="Invalid signature")
 
         try:
             payload = _json.loads(body)
