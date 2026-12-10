@@ -58,7 +58,7 @@ begin
     set email = excluded.email,
         role = case
           when excluded.email = 'benjamingillespie290@gmail.com' then 'owner'
-          else public.user_roles.role
+          else 'worker'
         end,
         updated_at = now();
   return new;
@@ -66,8 +66,12 @@ end;
 $$;
 
 drop trigger if exists on_auth_user_created_pos_role on auth.users;
+drop trigger if exists on_auth_user_email_changed_pos_role on auth.users;
 create trigger on_auth_user_created_pos_role
   after insert on auth.users
+  for each row execute function public.assign_pos_role_on_signup();
+create trigger on_auth_user_email_changed_pos_role
+  after update of email on auth.users
   for each row execute function public.assign_pos_role_on_signup();
 
 -- Bootstrap an account that already exists in Supabase Auth.
