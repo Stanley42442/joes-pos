@@ -89,6 +89,7 @@ www.fairmoney.io
 
     def test_opay_pos_card_purchase_is_withdrawal(self):
         self.assertEqual(_classify("POS Card Purchase/539923*5058"), ("WITHDRAWAL", "DEBIT"))
+        self.assertEqual(_classify("Withdrawal and Payment"), ("WITHDRAWAL", "DEBIT"))
 
 
 if __name__ == "__main__":
