@@ -295,6 +295,13 @@ def _parse_amount_stmt(raw: str) -> Optional[float]:
         return None
 
 
+
+def _parse_opay_value_date(raw: str) -> Optional[str]:
+    try:
+        return datetime.strptime(raw.strip(), "%d %b %Y").strftime("%Y-%m-%d")
+    except ValueError:
+        return None
+
 def parse_opay_account_statement_pdf(file_bytes: bytes) -> list[dict]:
     """
     Parse an OPay Account Statement PDF (Wallet or Savings account).
@@ -314,7 +321,15 @@ def parse_opay_account_statement_pdf(file_bytes: bytes) -> list[dict]:
         with fitz.open(stream=file_bytes, filetype="pdf") as pdf:
             for page in pdf:
                 pages_text.append(page.get_text())
-        raw_lines = "\n".join(pages_text).split("\n")
+        raw_text = "\n".join(pages_text)
+        raw_lines = raw_text.split("\n")
+        account_name_match = re.search(r"Account Name:\s*(.+)", raw_text, re.I)
+        account_number_match = re.search(r"Account Number:\s*(\S+)", raw_text, re.I)
+        account_type_match = re.search(r"Account Type:\s*(.+)", raw_text, re.I)
+        account_name = account_name_match.group(1).strip() if account_name_match else None
+        account_number = account_number_match.group(1).strip() if account_number_match else None
+        account_type_text = account_type_match.group(1).strip().lower() if account_type_match else ""
+        account_type = "SAVINGS" if "saving" in account_type_text else "WALLET" if "wallet" in account_type_text else "ACCOUNT"
     except Exception as exc:
         log.warning(f"OPay Account Statement PDF: failed to extract text: {exc}")
         return []
@@ -336,7 +351,8 @@ def parse_opay_account_statement_pdf(file_bytes: bytes) -> list[dict]:
         # ── Value Date ────────────────────────────────────────────────────
         if i >= len(lines) or not _STMT_VALUE_DATE_RE.match(lines[i]):
             continue
-        i += 1  # value date consumed but not stored separately
+        value_date_raw = lines[i]
+        i += 1
 
         # ── Description (multi-line) ──────────────────────────────────────
         desc_lines: list[str] = []
@@ -365,7 +381,8 @@ def parse_opay_account_statement_pdf(file_bytes: bytes) -> list[dict]:
 
         if i >= len(lines):
             break
-        i += 1  # balance — consumed but not stored
+        balance_raw = lines[i]; i += 1
+        balance_after = _parse_amount_stmt(balance_raw)
 
         if i >= len(lines):
             break
@@ -427,6 +444,15 @@ def parse_opay_account_statement_pdf(file_bytes: bytes) -> list[dict]:
             "amount":      amount,
             "status":      "SUCCESS",
             "provider":    "OPay",
+            "account_name": account_name,
+            "account_number": account_number,
+            "account_type": account_type,
+            "value_date": _parse_date_pdf(value_date_raw.replace(" ", "-")) if False else _parse_opay_value_date(value_date_raw),
+            "debit": debit,
+            "credit": credit,
+            "charge": None,
+            "balance_after": balance_after,
+            "channel": channel,
             "terminal_id": None,
             "reference":   reference,
             "date":        date_str,
