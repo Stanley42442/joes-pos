@@ -245,8 +245,10 @@ def send_admin_alert(message: str) -> None:
                 timeout=10,
             )
             log.info("Admin alert sent via Telegram.")
-        except Exception as exc:
-            log.error(f"Telegram alert failed: {exc}")
+        except Exception:
+            # httpx exceptions include the request URL, which contains the bot token.
+            # Never log the exception or traceback for this request.
+            log.error("Telegram alert delivery failed (request details redacted).")
     else:
         log.error(
             f"ADMIN ALERT (add TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID to .envrc): {message}"
