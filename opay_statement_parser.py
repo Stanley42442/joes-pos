@@ -447,7 +447,7 @@ def parse_opay_account_statement_pdf(file_bytes: bytes) -> list[dict]:
             "account_name": account_name,
             "account_number": account_number,
             "account_type": account_type,
-            "value_date": _parse_date_pdf(value_date_raw.replace(" ", "-")) if False else _parse_opay_value_date(value_date_raw),
+            "value_date": _parse_opay_value_date(value_date_raw),
             "debit": debit,
             "credit": credit,
             "charge": None,
