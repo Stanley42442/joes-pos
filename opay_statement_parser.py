@@ -177,6 +177,16 @@ def parse_opay_excel(file_bytes: bytes) -> list[dict]:
         if None in (idx_date, idx_desc):
             return []
 
+        account_name = None
+        account_number = None
+        for metadata_row in all_rows[:header_row_idx]:
+            for index, cell in enumerate(metadata_row):
+                label = str(cell or "").strip().lower()
+                if label == "account name" and index + 1 < len(metadata_row):
+                    account_name = str(metadata_row[index + 1] or "").strip() or None
+                elif label == "account number" and index + 1 < len(metadata_row):
+                    account_number = str(metadata_row[index + 1] or "").strip() or None
+
         rows_out = []
         for row in all_rows[header_row_idx + 1:]:
             if all(c is None or str(c).strip() == "" for c in row):
@@ -219,6 +229,8 @@ def parse_opay_excel(file_bytes: bytes) -> list[dict]:
                 "balance_after":  balance_after,
                 "channel":        channel,
                 "account_type":   account_type,
+                "account_name":   account_name,
+                "account_number": account_number,
                 "value_date":     value_date,
                 "status":         "SUCCESS",
                 "provider":       "OPay",
