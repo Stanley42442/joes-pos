@@ -116,7 +116,7 @@ def parse_fairmoney_statement(file_bytes: bytes) -> list[dict[str, Any]]:
                 if not current:
                     continue
 
-                time_match = re.search(r"\\b(\\d{1,2}:\\d{2})\\s*(AM|PM)\\b", line_text, re.I)
+                time_match = re.search(r"\b(\d{1,2}:\d{2})\s*(AM|PM)\b", line_text, re.I)
                 if time_match:
                     current["time_raw"] = f"{time_match.group(1)} {time_match.group(2)}"
                 for word in line_words:
