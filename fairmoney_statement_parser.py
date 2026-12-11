@@ -117,12 +117,15 @@ def parse_fairmoney_statement(file_bytes: bytes) -> list[dict[str, Any]]:
                 if not current:
                     continue
 
+                time_match = re.search(r"\\b(\\d{1,2}:\\d{2})\\s*(AM|PM)\\b", line_text, re.I)
+                if time_match:
+                    current["time_raw"] = f"{time_match.group(1)} {time_match.group(2)}"
                 for word in line_words:
                     x = float(word["x0"])
                     token = word["text"]
-                    if _TIME_RE.match(token):
-                        current["time_raw"] = token
-                    elif x < 175 and token != current["date_raw"] and not _TIME_RE.match(token):
+                    if _TIME_RE.match(token) or token.upper() in {"AM", "PM"}:
+                        continue
+                    if x < 175 and token != current["date_raw"]:
                         if re.fullmatch(r"[A-Za-z0-9-]+", token):
                             current["reference_parts"].append(token)
                     elif 175 <= x < 340:
