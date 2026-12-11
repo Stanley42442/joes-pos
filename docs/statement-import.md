@@ -9,7 +9,10 @@ calculator.
 
 Apply `supabase/migrations/20261211000000_statement_transactions.sql` before
 using the updated `/upload-statement` endpoint. The migration is versioned in
-this repository and is not applied automatically by the parser.
+this repository and is not applied automatically by the parser. Row-level
+security is enabled, but no authenticated-user read policy is added yet. This
+keeps imported bank statements private until the dashboard's owner/worker
+permissions are explicitly applied to this table.
 
 ## Supported statement formats
 
