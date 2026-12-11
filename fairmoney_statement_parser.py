@@ -147,9 +147,8 @@ def parse_fairmoney_statement_pdf(file_bytes: bytes) -> list[dict]:
         ):
             continue
         for customer_tx in reversed(transactions):
-            if (
-                customer_tx is fee_row:
-                    break
+            if customer_tx is fee_row:
+                break
             if (
                 customer_tx.get("date") == fee_row.get("date")
                 and customer_tx.get("time") == fee_row.get("time")
