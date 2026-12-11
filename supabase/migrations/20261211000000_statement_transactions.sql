@@ -38,7 +38,6 @@ create index if not exists idx_statement_transactions_reference
 
 alter table public.statement_transactions enable row level security;
 
-create policy "authenticated_read_statement_transactions"
-  on public.statement_transactions
-  for select to authenticated
-  using (true);
+-- No authenticated-user policy is created yet. Bank statement data remains
+-- inaccessible through client roles until the dashboard's owner/worker access
+-- rules are explicitly defined. The backend service-role client bypasses RLS.
