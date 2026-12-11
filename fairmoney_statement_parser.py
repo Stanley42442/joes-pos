@@ -132,19 +132,13 @@ def parse_fairmoney_statement(file_bytes: bytes) -> list[dict[str, Any]]:
                     token = word["text"]
                     if _TIME_RE.match(token) or token.upper() in {"AM", "PM"}:
                         continue
-                    if x < 175 and token != current["date_raw"]:
-                        if re.fullmatch(r"\d+", token):
-                            current["reference_parts"].append(token)
-                    elif 175 <= x < 340:
-                        current["description_parts"].append(token)
-                    elif _AMOUNT_RE.match(token):
+                    # Amounts may begin slightly left of the debit column's
+                    # nominal x-coordinate, so detect numeric cells first.
+                    if _AMOUNT_RE.match(token):
                         value = _amount(token)
                         if value is None:
                             continue
                         right_edge = float(word["x1"])
-                        # Statement values are right-aligned in their columns.
-                        # Classify by the right edge to avoid boundary rounding
-                        # shifting a credit into the debit column.
                         if 340 < right_edge <= 400:
                             current["debit"] = value
                         elif 400 < right_edge <= 454:
@@ -153,6 +147,11 @@ def parse_fairmoney_statement(file_bytes: bytes) -> list[dict[str, Any]]:
                             current["charge"] = value
                         elif right_edge > 516:
                             current["balance_after"] = value
+                    elif x < 175 and token != current["date_raw"]:
+                        if re.fullmatch(r"\d+", token):
+                            current["reference_parts"].append(token)
+                    elif 175 <= x < 340:
+                        current["description_parts"].append(token)
 
             if current:
                 rows.append(current)
