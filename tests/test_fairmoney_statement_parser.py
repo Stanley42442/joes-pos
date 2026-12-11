@@ -45,16 +45,33 @@ Sent to Customer Name
 2,000.00
 20.00
 74,310.55
+08/07/2026
+10:23 AM
+178350253719381921
+0814
+7.5% VAT Charge on FeeDebit
+1.50
+74,308.55
+08/07/2026
+10:23 AM
+178350254019381921
+0815
+Stamp Duty on Electronic Fund Transfer
+50.00
+74,258.55
 """)
         self.assertTrue(is_fairmoney_statement_pdf(pdf))
         rows = parse_fairmoney_statement_pdf(pdf)
-        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(rows), 4)
         self.assertEqual(rows[0]["type"], "WITHDRAWAL")
         self.assertEqual(rows[0]["amount"], 15000.0)
         self.assertEqual(rows[0]["statement_charge"], 75.0)
         self.assertEqual(rows[0]["reference"], "1783502527193819803854")
         self.assertEqual(rows[1]["type"], "TRANSFER")
         self.assertEqual(rows[1]["reference"], "1783502532193819210813")
+        self.assertEqual(rows[1]["statement_provider_fee"], 71.5)
+        self.assertEqual(rows[2]["type"], "INTERNAL")
+        self.assertEqual(rows[3]["type"], "INTERNAL")
 
     def test_bank_fees_are_internal(self):
         pdf = make_pdf("""Account statement
