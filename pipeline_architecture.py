@@ -37,8 +37,8 @@ log = logging.getLogger(__name__)
 #                              Removed from chain — wastes 30s per email.
 #                              NOTE: Gemini 2.0 Flash is NOT on the free tier
 #                              (0/0 limits) — do not use it.
-#   2. Groq (Llama 3.3 70B) — 500 RPD, 30 RPM. Content truncated to 80K chars
-#                              to avoid HTTP 413.
+#   2. Groq (GPT OSS 120B) — supported replacement for the retired Llama 3.3
+#                              model. Content truncated to 80K chars to avoid HTTP 413.
 #   3. Cerebras (Llama 3.3 70B) — Fast free fallback, 128K context.
 # ---------------------------------------------------------------------------
 AI_PROVIDERS = [
@@ -52,9 +52,9 @@ AI_PROVIDERS = [
         "max_chars": None,
     },
     {
-        "name":      "Groq (Llama 3.3 70B)",
+        "name":      "Groq (GPT OSS 120B)",
         "type":      "openai_compat",
-        "model":     "llama-3.3-70b-versatile",
+        "model":     "openai/gpt-oss-120b",
         "env_key":   "GROQ_API_KEY",
         "base_url":  "https://api.groq.com/openai/v1/chat/completions",
         "timeout":   60,
