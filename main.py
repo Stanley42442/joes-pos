@@ -831,17 +831,32 @@ def server_mode() -> None:
             if status not in ("SUCCESS", "SUCCESSFUL"):
                 continue
 
+            calculation_global_settings = global_settings
+            if provider_key == "fairmoney":
+                # FairMoney's statement provides the actual transaction fee,
+                # VAT and stamp duty rows; don't apply the global estimates too.
+                calculation_global_settings = {
+                    **global_settings,
+                    "transfer_vat_rate": "0",
+                    "transfer_stamp_duty_flat": "0",
+                    "transfer_stamp_duty_threshold": "0",
+                }
+
             profit_data = (
                 _calc_profit(
                     amount=float(tx.get("amount", 0)),
                     transaction_type=tx.get("type", "UNKNOWN"),
                     settings=settings,
-                    global_settings=global_settings,
+                    global_settings=calculation_global_settings,
                 )
                 if settings else
                 {"customer_charge": 0.0, "provider_fee": 0.0,
                  "profit": 0.0, "calculation_method": "unknown"}
             )
+
+            if provider_key == "fairmoney" and "statement_provider_fee" in tx:
+                profit_data["provider_fee"] = round(float(tx.get("statement_provider_fee") or 0), 2)
+                profit_data["calculation_method"] = "statement_actual_fees"
 
             direction_raw = tx.get("direction")
             direction = None
