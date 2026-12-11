@@ -5,7 +5,7 @@ create table if not exists public.statement_transactions (
   id uuid primary key default gen_random_uuid(),
   provider text not null,
   account_name text,
-  account_number text,
+  account_number text not null default 'UNKNOWN',
   account_type text,
   transaction_date date not null,
   transaction_time time,
