@@ -140,15 +140,13 @@ def parse_fairmoney_statement_pdf(file_bytes: bytes) -> list[dict]:
     for tx in transactions:
         tx["statement_provider_fee"] = float(tx.get("statement_charge") or 0.0)
 
-    for fee_row in transactions:
+    for fee_index, fee_row in enumerate(transactions):
         desc = fee_row.get("description", "").lower()
         if fee_row.get("type") != "INTERNAL" or not (
             "vat charge" in desc or "stamp duty" in desc
         ):
             continue
-        for customer_tx in reversed(transactions):
-            if customer_tx is fee_row:
-                break
+        for customer_tx in reversed(transactions[:fee_index]):
             if (
                 customer_tx.get("date") == fee_row.get("date")
                 and customer_tx.get("time") == fee_row.get("time")
