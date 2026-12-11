@@ -125,7 +125,7 @@ def parse_fairmoney_statement(file_bytes: bytes) -> list[dict[str, Any]]:
                     if _TIME_RE.match(token) or token.upper() in {"AM", "PM"}:
                         continue
                     if x < 175 and token != current["date_raw"]:
-                        if re.fullmatch(r"[A-Za-z0-9-]+", token):
+                        if re.fullmatch(r"\\d+", token):
                             current["reference_parts"].append(token)
                     elif 175 <= x < 340:
                         current["description_parts"].append(token)
