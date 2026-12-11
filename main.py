@@ -844,7 +844,7 @@ def server_mode() -> None:
                 time_value = tx.get("transaction_time")
                 account_type = tx.get("account_type")
                 account_name = tx.get("account_name")
-                account_number = tx.get("account_number")
+                account_number = tx.get("account_number") or "UNKNOWN"
                 reference = tx.get("reference")
                 description = tx.get("description") or ""
                 debit = tx.get("debit")
@@ -863,7 +863,7 @@ def server_mode() -> None:
                 time_value = tx.get("time")
                 account_type = tx.get("account_type", "ACCOUNT")
                 account_name = tx.get("account_name")
-                account_number = tx.get("account_number")
+                account_number = tx.get("account_number") or "UNKNOWN"
                 reference = tx.get("reference")
                 description = tx.get("description") or ""
                 debit = tx.get("debit")
