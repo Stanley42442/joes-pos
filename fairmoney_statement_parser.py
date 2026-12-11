@@ -8,7 +8,7 @@ log = logging.getLogger(__name__)
 
 _DATE_RE = re.compile(r"^\d{2}/\d{2}/\d{4}$")
 _TIME_RE = re.compile(r"^\d{1,2}:\d{2}\s+[AP]M$", re.I)
-_REF_RE = re.compile(r"^\d{3,}$")
+_REF_RE = re.compile(r"^\d+$")
 _MONEY_RE = re.compile(r"^\d[\d,]*\.\d{2}$")
 
 
