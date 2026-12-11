@@ -781,101 +781,168 @@ def server_mode() -> None:
         file_bytes = await upload.read()
         ext        = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
 
-        from opay_statement_parser import parse_opay_pdf, parse_opay_excel
-        from profit_calculator import calculate_transaction_profit as _calc_profit
+        import hashlib
+        from opay_statement_parser import (
+            parse_opay_pdf,
+            parse_opay_excel,
+            parse_opay_account_statement_pdf,
+        )
+        from fairmoney_statement_parser import parse_fairmoney_statement
         from supabase import create_client as _sc
 
         _supabase = _sc(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"])
 
+        log.info(f"Manual statement upload: inspecting '{filename}' ({len(file_bytes)} bytes)")
+        provider = None
+        transactions = []
+
         if ext == "pdf":
-            log.info(f"Manual upload: parsing PDF '{filename}' ({len(file_bytes)} bytes)")
-            transactions = parse_opay_pdf(file_bytes)
+            # FairMoney statements have an account summary/header and a columnar
+            # Date/Reference/Description table. OPay uses its own PDF layouts.
+            fairmoney_rows = parse_fairmoney_statement(file_bytes)
+            if fairmoney_rows:
+                provider, transactions = "FairMoney", fairmoney_rows
+            else:
+                opay_rows = parse_opay_account_statement_pdf(file_bytes)
+                if not opay_rows:
+                    opay_rows = parse_opay_pdf(file_bytes)
+                if opay_rows:
+                    provider, transactions = "OPay", opay_rows
         elif ext in ("xlsx", "xls"):
-            log.info(f"Manual upload: parsing Excel '{filename}' ({len(file_bytes)} bytes)")
-            transactions = parse_opay_excel(file_bytes)
+            opay_rows = parse_opay_excel(file_bytes)
+            if opay_rows:
+                provider, transactions = "OPay", opay_rows
         else:
             raise HTTPException(
                 status_code=400,
                 detail=f"Unsupported file type '.{ext}' — upload a .pdf or .xlsx statement"
             )
 
+        file_sha256 = hashlib.sha256(file_bytes).hexdigest()
         del file_bytes
         gc.collect()
 
-        if not transactions:
+        if not transactions or not provider:
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    "Parser extracted 0 transactions. "
-                    "Check that this is an OPay statement PDF or Excel file."
+                    "No supported statement transactions were extracted. "
+                    "Supported formats are FairMoney account-statement PDF and "
+                    "OPay account-statement PDF/Excel or transaction-report PDF."
                 )
             )
 
-        log.info(f"Manual upload: {len(transactions)} transactions parsed from '{filename}'")
-
-        settings_rows    = _supabase.table("provider_settings").select("*").execute()
-        settings_by_prov = {r["provider_name"].lower(): r for r in (settings_rows.data or [])}
-        settings         = settings_by_prov.get("opay")
-        global_settings  = _load_global_settings(_supabase)
+        log.info(
+            "Manual statement upload: %d %s movements parsed from '%s'",
+            len(transactions), provider, filename
+        )
 
         rows_to_insert = []
         for tx in transactions:
-            status = tx.get("status", "").upper()
-            if status not in ("SUCCESS", "SUCCESSFUL"):
+            if provider == "FairMoney":
+                date_value = tx.get("transaction_date")
+                time_value = tx.get("transaction_time")
+                account_type = tx.get("account_type")
+                account_name = tx.get("account_name")
+                account_number = tx.get("account_number") or "UNKNOWN"
+                reference = tx.get("reference")
+                description = tx.get("description") or ""
+                debit = tx.get("debit")
+                credit = tx.get("credit")
+                charge = tx.get("charge")
+                balance_after = tx.get("balance_after")
+                channel = tx.get("channel")
+                transaction_type = tx.get("transaction_type", "UNKNOWN")
+                direction = tx.get("direction")
+                amount = tx.get("amount")
+                value_date = tx.get("value_date")
+                raw_data = tx.get("raw_data", tx)
+                fingerprint = tx.get("source_fingerprint")
+            else:
+                date_value = tx.get("date")
+                time_value = tx.get("time")
+                account_type = tx.get("account_type", "ACCOUNT")
+                account_name = tx.get("account_name")
+                account_number = tx.get("account_number") or "UNKNOWN"
+                reference = tx.get("reference")
+                description = tx.get("description") or ""
+                debit = tx.get("debit")
+                credit = tx.get("credit")
+                if debit is None and credit is None:
+                    debit = tx.get("amount") if tx.get("direction") == "DEBIT" else None
+                    credit = tx.get("amount") if tx.get("direction") == "CREDIT" else None
+                charge = tx.get("charge")
+                balance_after = tx.get("balance_after")
+                channel = tx.get("channel")
+                transaction_type = tx.get("type", "UNKNOWN")
+                direction = tx.get("direction")
+                amount = tx.get("amount")
+                value_date = tx.get("value_date")
+                raw_data = tx
+                fingerprint = None
+
+            fingerprint_source = "|".join(
+                str(value or "") for value in (
+                    provider, account_number, account_type, date_value, time_value,
+                    reference, description, debit, credit, charge, balance_after
+                )
+            )
+            fingerprint = fingerprint or hashlib.sha256(fingerprint_source.encode("utf-8")).hexdigest()
+
+            if not date_value or not description or amount is None:
                 continue
 
-            profit_data = (
-                _calc_profit(
-                    amount=float(tx.get("amount", 0)),
-                    transaction_type=tx.get("type", "UNKNOWN"),
-                    settings=settings,
-                    global_settings=global_settings,
-                )
-                if settings else
-                {"customer_charge": 0.0, "provider_fee": 0.0,
-                 "profit": 0.0, "calculation_method": "unknown"}
-            )
-
-            direction_raw = tx.get("direction")
-            direction = None
-            if isinstance(direction_raw, str):
-                d = direction_raw.strip().upper()
-                if d in ("DEBIT", "CREDIT"):
-                    direction = d
-
             rows_to_insert.append({
-                "processed_email_id":    None,
-                "terminal_id":           tx.get("terminal_id"),
-                "provider":              "OPay",
-                "transaction_type":      tx.get("type", "UNKNOWN"),
-                "direction":             direction,
-                "amount":                float(tx.get("amount", 0)),
-                "status":                "SUCCESSFUL",
-                "transaction_date":      tx.get("date"),
-                "transaction_reference": tx.get("reference"),
-                "customer_charge":       profit_data["customer_charge"],
-                "provider_fee":          profit_data["provider_fee"],
-                "calculation_method":    profit_data.get("calculation_method"),
-                "raw_data":              tx,
+                "provider": provider,
+                "account_name": account_name,
+                "account_number": account_number,
+                "account_type": account_type,
+                "transaction_date": date_value,
+                "transaction_time": time_value,
+                "value_date": value_date,
+                "transaction_reference": reference,
+                "description": description,
+                "transaction_type": transaction_type,
+                "direction": direction if direction in ("DEBIT", "CREDIT") else None,
+                "amount": float(amount),
+                "debit": float(debit) if debit is not None else None,
+                "credit": float(credit) if credit is not None else None,
+                "charge": float(charge) if charge is not None else None,
+                "balance_after": float(balance_after) if balance_after is not None else None,
+                "channel": channel,
+                "source_file_sha256": file_sha256,
+                "source_fingerprint": fingerprint,
+                "raw_data": raw_data,
             })
+
+        if not rows_to_insert:
+            raise HTTPException(
+                status_code=422,
+                detail="Transactions were detected, but none had the required date, description and amount fields."
+            )
 
         saved = 0
         CHUNK = 500
         for i in range(0, len(rows_to_insert), CHUNK):
             chunk = rows_to_insert[i : i + CHUNK]
-            _supabase.table("transactions").upsert(
+            result = _supabase.table("statement_transactions").upsert(
                 chunk,
-                on_conflict="transaction_reference,transaction_date,provider",
+                on_conflict="provider,account_number,source_fingerprint",
                 ignore_duplicates=True,
             ).execute()
-            saved += len(chunk)
+            saved += len(result.data or [])
 
-        log.info(f"Manual upload complete — {saved} rows upserted from '{filename}'")
+        log.info(
+            "Statement upload complete — %d parsed, %d newly saved (%s)",
+            len(transactions), saved, provider
+        )
         return {
-            "status":   "ok",
+            "status": "ok",
             "filename": filename,
-            "parsed":   len(transactions),
-            "saved":    saved,
+            "provider": provider,
+            "parsed": len(transactions),
+            "saved": saved,
+            "table": "statement_transactions",
         }
 
     port = int(os.environ.get("PORT", 8000))

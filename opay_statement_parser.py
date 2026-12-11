@@ -69,7 +69,7 @@ def _classify(description: str) -> tuple[str, Optional[str]]:
     for pattern, category, direction in DESCRIPTION_MAP:
         if re.search(pattern, desc_lower):
             return category, direction
-    return "TRANSFER", None
+    return "UNKNOWN", None
 
 
 # ---------------------------------------------------------------------------
@@ -170,9 +170,22 @@ def parse_opay_excel(file_bytes: bytes) -> list[dict]:
         idx_debit  = get_col("debit(₦)", "debit", "debit(ngn)", "debit amount")
         idx_credit = get_col("credit(₦)", "credit", "credit(ngn)", "credit amount")
         idx_ref    = get_col("transaction reference", "reference", "txn ref", "txn id")
+        idx_value_date = get_col("value date")
+        idx_balance = get_col("balance after(₦)", "balance after", "balance")
+        idx_channel = get_col("channel")
 
         if None in (idx_date, idx_desc):
             return []
+
+        account_name = None
+        account_number = None
+        for metadata_row in all_rows[:header_row_idx]:
+            for index, cell in enumerate(metadata_row):
+                label = str(cell or "").strip().lower()
+                if label == "account name" and index + 1 < len(metadata_row):
+                    account_name = str(metadata_row[index + 1] or "").strip() or None
+                elif label == "account number" and index + 1 < len(metadata_row):
+                    account_number = str(metadata_row[index + 1] or "").strip() or None
 
         rows_out = []
         for row in all_rows[header_row_idx + 1:]:
@@ -187,6 +200,9 @@ def parse_opay_excel(file_bytes: bytes) -> list[dict]:
             debit_val   = _parse_amount_excel(row[idx_debit]  if idx_debit  is not None else None)
             credit_val  = _parse_amount_excel(row[idx_credit] if idx_credit is not None else None)
             reference   = str(row[idx_ref]).strip() if (idx_ref is not None and row[idx_ref]) else None
+            value_date, _ = _parse_date_excel(row[idx_value_date] if idx_value_date is not None else None)
+            balance_after = _parse_amount_excel(row[idx_balance] if idx_balance is not None else None)
+            channel = str(row[idx_channel]).strip() if idx_channel is not None and row[idx_channel] else None
 
             if credit_val is not None and debit_val is None:
                 amount, direction = credit_val, "CREDIT"
@@ -202,17 +218,27 @@ def parse_opay_excel(file_bytes: bytes) -> list[dict]:
             if desc_direction == "CREDIT" and category == "DEPOSIT":
                 direction = "CREDIT"
 
+            account_type = "SAVINGS" if "saving" in ws.title.lower() else "WALLET"
             rows_out.append({
-                "type":        category,
-                "direction":   direction,
-                "amount":      amount,
-                "status":      "SUCCESS",
-                "provider":    "OPay",
-                "terminal_id": None,
-                "reference":   reference,
-                "date":        date_str,
-                "time":        time_str,
-                "description": description,
+                "type":           category,
+                "direction":      direction,
+                "amount":         amount,
+                "debit":          debit_val,
+                "credit":         credit_val,
+                "charge":         None,
+                "balance_after":  balance_after,
+                "channel":        channel,
+                "account_type":   account_type,
+                "account_name":   account_name,
+                "account_number": account_number,
+                "value_date":     value_date,
+                "status":         "SUCCESS",
+                "provider":       "OPay",
+                "terminal_id":    None,
+                "reference":      reference,
+                "date":           date_str,
+                "time":           time_str,
+                "description":    description,
             })
         return rows_out
 
@@ -224,8 +250,9 @@ def parse_opay_excel(file_bytes: bytes) -> list[dict]:
     for sheet_name in wb.sheetnames:
         sheet_txns = _parse_sheet(wb[sheet_name])
         for tx in sheet_txns:
-            # Deduplicate within the workbook by reference+date
-            dedup_key = (tx.get("reference"), tx.get("date"))
+            # Account is part of identity: wallet and savings can legitimately
+            # contain the same reference/date for the two sides of a movement.
+            dedup_key = (tx.get("account_type"), tx.get("reference"), tx.get("date"), tx.get("time"))
             if dedup_key in seen_refs:
                 continue
             seen_refs.add(dedup_key)
@@ -268,6 +295,13 @@ def _parse_amount_stmt(raw: str) -> Optional[float]:
         return None
 
 
+
+def _parse_opay_value_date(raw: str) -> Optional[str]:
+    try:
+        return datetime.strptime(raw.strip(), "%d %b %Y").strftime("%Y-%m-%d")
+    except ValueError:
+        return None
+
 def parse_opay_account_statement_pdf(file_bytes: bytes) -> list[dict]:
     """
     Parse an OPay Account Statement PDF (Wallet or Savings account).
@@ -287,7 +321,15 @@ def parse_opay_account_statement_pdf(file_bytes: bytes) -> list[dict]:
         with fitz.open(stream=file_bytes, filetype="pdf") as pdf:
             for page in pdf:
                 pages_text.append(page.get_text())
-        raw_lines = "\n".join(pages_text).split("\n")
+        raw_text = "\n".join(pages_text)
+        raw_lines = raw_text.split("\n")
+        account_name_match = re.search(r"Account Name:\s*(.+)", raw_text, re.I)
+        account_number_match = re.search(r"Account Number:\s*(\S+)", raw_text, re.I)
+        account_type_match = re.search(r"Account Type:\s*(.+)", raw_text, re.I)
+        account_name = account_name_match.group(1).strip() if account_name_match else None
+        account_number = account_number_match.group(1).strip() if account_number_match else None
+        account_type_text = account_type_match.group(1).strip().lower() if account_type_match else ""
+        account_type = "SAVINGS" if "saving" in account_type_text else "WALLET" if "wallet" in account_type_text else "ACCOUNT"
     except Exception as exc:
         log.warning(f"OPay Account Statement PDF: failed to extract text: {exc}")
         return []
@@ -309,7 +351,8 @@ def parse_opay_account_statement_pdf(file_bytes: bytes) -> list[dict]:
         # ── Value Date ────────────────────────────────────────────────────
         if i >= len(lines) or not _STMT_VALUE_DATE_RE.match(lines[i]):
             continue
-        i += 1  # value date consumed but not stored separately
+        value_date_raw = lines[i]
+        i += 1
 
         # ── Description (multi-line) ──────────────────────────────────────
         desc_lines: list[str] = []
@@ -338,7 +381,8 @@ def parse_opay_account_statement_pdf(file_bytes: bytes) -> list[dict]:
 
         if i >= len(lines):
             break
-        i += 1  # balance — consumed but not stored
+        balance_raw = lines[i]; i += 1
+        balance_after = _parse_amount_stmt(balance_raw)
 
         if i >= len(lines):
             break
@@ -400,6 +444,15 @@ def parse_opay_account_statement_pdf(file_bytes: bytes) -> list[dict]:
             "amount":      amount,
             "status":      "SUCCESS",
             "provider":    "OPay",
+            "account_name": account_name,
+            "account_number": account_number,
+            "account_type": account_type,
+            "value_date": _parse_opay_value_date(value_date_raw),
+            "debit": debit,
+            "credit": credit,
+            "charge": None,
+            "balance_after": balance_after,
+            "channel": channel,
             "terminal_id": None,
             "reference":   reference,
             "date":        date_str,
