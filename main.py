@@ -782,14 +782,22 @@ def server_mode() -> None:
         ext        = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
 
         from opay_statement_parser import parse_opay_pdf, parse_opay_excel
+        from fairmoney_statement_parser import is_fairmoney_statement_pdf, parse_fairmoney_statement_pdf
         from profit_calculator import calculate_transaction_profit as _calc_profit
         from supabase import create_client as _sc
 
         _supabase = _sc(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"])
 
+        provider_key = "opay"
+        provider_label = "OPay"
         if ext == "pdf":
             log.info(f"Manual upload: parsing PDF '{filename}' ({len(file_bytes)} bytes)")
-            transactions = parse_opay_pdf(file_bytes)
+            if is_fairmoney_statement_pdf(file_bytes):
+                provider_key = "fairmoney"
+                provider_label = "FairMoney"
+                transactions = parse_fairmoney_statement_pdf(file_bytes)
+            else:
+                transactions = parse_opay_pdf(file_bytes)
         elif ext in ("xlsx", "xls"):
             log.info(f"Manual upload: parsing Excel '{filename}' ({len(file_bytes)} bytes)")
             transactions = parse_opay_excel(file_bytes)
@@ -806,8 +814,7 @@ def server_mode() -> None:
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    "Parser extracted 0 transactions. "
-                    "Check that this is an OPay statement PDF or Excel file."
+                    "Parser extracted 0 transactions. Check that this is a supported OPay or FairMoney statement."
                 )
             )
 
@@ -815,7 +822,7 @@ def server_mode() -> None:
 
         settings_rows    = _supabase.table("provider_settings").select("*").execute()
         settings_by_prov = {r["provider_name"].lower(): r for r in (settings_rows.data or [])}
-        settings         = settings_by_prov.get("opay")
+        settings         = settings_by_prov.get(provider_key)
         global_settings  = _load_global_settings(_supabase)
 
         rows_to_insert = []
@@ -846,7 +853,7 @@ def server_mode() -> None:
             rows_to_insert.append({
                 "processed_email_id":    None,
                 "terminal_id":           tx.get("terminal_id"),
-                "provider":              "OPay",
+                "provider":              provider_key,
                 "transaction_type":      tx.get("type", "UNKNOWN"),
                 "direction":             direction,
                 "amount":                float(tx.get("amount", 0)),
@@ -870,7 +877,7 @@ def server_mode() -> None:
             ).execute()
             saved += len(chunk)
 
-        log.info(f"Manual upload complete — {saved} rows upserted from '{filename}'")
+        log.info(f"Manual upload complete — {saved} {provider_label} rows upserted from '{filename}'")
         return {
             "status":   "ok",
             "filename": filename,
