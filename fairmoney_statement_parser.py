@@ -91,7 +91,7 @@ def parse_fairmoney_statement(file_bytes: bytes) -> list[dict[str, Any]]:
             words = page.get_text("words") or []
             lines: dict[float, list[dict[str, Any]]] = defaultdict(list)
             for x0, y0, x1, y1, token, block_no, line_no, word_no in words:
-                lines[round(float(y0), 1)].append({"x0": x0, "text": token})
+                lines[round(float(y0), 1)].append({"x0": x0, "x1": x1, "text": token})
             ordered = []
             for top in sorted(lines):
                 ordered.append((top, sorted(lines[top], key=lambda w: float(w["x0"]))))
@@ -101,6 +101,14 @@ def parse_fairmoney_statement(file_bytes: bytes) -> list[dict[str, Any]]:
                 line_text = " ".join(w["text"] for w in line_words).strip()
                 first_word = line_words[0]["text"] if line_words else ""
                 if first_word.lower() in _HEADER_WORDS:
+                    continue
+                if any(marker in line_text.lower() for marker in (
+                    "www.fairmoney.io", "pade odanye", "licensed by central bank",
+                    "insured by the ndic",
+                )):
+                    if current:
+                        rows.append(current)
+                        current = None
                     continue
                 if _DATE_RE.match(first_word):
                     if current:
@@ -133,13 +141,17 @@ def parse_fairmoney_statement(file_bytes: bytes) -> list[dict[str, Any]]:
                         value = _amount(token)
                         if value is None:
                             continue
-                        if 340 <= x < 400:
+                        right_edge = float(word["x1"])
+                        # Statement values are right-aligned in their columns.
+                        # Classify by the right edge to avoid boundary rounding
+                        # shifting a credit into the debit column.
+                        if 340 < right_edge <= 400:
                             current["debit"] = value
-                        elif 400 <= x < 454:
+                        elif 400 < right_edge <= 454:
                             current["credit"] = value
-                        elif 454 <= x < 516:
+                        elif 454 < right_edge <= 516:
                             current["charge"] = value
-                        elif x >= 516:
+                        elif right_edge > 516:
                             current["balance_after"] = value
 
             if current:
