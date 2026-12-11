@@ -7,7 +7,6 @@ uses the statement's column positions rather than guessing from line order.
 from __future__ import annotations
 
 import hashlib
-import io
 import logging
 import re
 from collections import defaultdict
@@ -66,21 +65,21 @@ def _fingerprint(row: dict[str, Any]) -> str:
 def parse_fairmoney_statement(file_bytes: bytes) -> list[dict[str, Any]]:
     """Parse a FairMoney PDF statement into complete normalized account movements."""
     try:
-        import pdfplumber
+        import fitz
     except ImportError:
         log.error("pdfplumber is required to parse FairMoney statements")
         return []
 
     try:
-        pdf = pdfplumber.open(io.BytesIO(file_bytes))
+        pdf = fitz.open(stream=file_bytes, filetype="pdf")
     except Exception as exc:
         log.warning("FairMoney PDF could not be opened: %s", exc)
         return []
 
     with pdf:
-        if not pdf.pages:
+        if not pdf:
             return []
-        first_text = pdf.pages[0].extract_text() or ""
+        first_text = pdf[0].get_text() or ""
         account_name_match = re.search(r"Account Name:\s*(.+)", first_text)
         account_number_match = re.search(r"Account Number:\s*(\S+)", first_text)
         account_name = account_name_match.group(1).strip() if account_name_match else None
@@ -88,11 +87,11 @@ def parse_fairmoney_statement(file_bytes: bytes) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         seen: set[str] = set()
 
-        for page_number, page in enumerate(pdf.pages, start=1):
-            words = page.extract_words(x_tolerance=2, y_tolerance=2, keep_blank_chars=False) or []
+        for page_number, page in enumerate(pdf, start=1):
+            words = page.get_text("words") or []
             lines: dict[float, list[dict[str, Any]]] = defaultdict(list)
-            for word in words:
-                lines[round(float(word["top"]), 1)].append(word)
+            for x0, y0, x1, y1, token, block_no, line_no, word_no in words:
+                lines[round(float(y0), 1)].append({"x0": x0, "text": token})
             ordered = []
             for top in sorted(lines):
                 ordered.append((top, sorted(lines[top], key=lambda w: float(w["x0"]))))
@@ -201,5 +200,5 @@ def parse_fairmoney_statement(file_bytes: bytes) -> list[dict[str, Any]]:
             row["raw_data"] = {"reference_parts": raw["reference_parts"], "description_parts": raw["description_parts"]}
             transactions.append(row)
 
-        log.info("FairMoney statement parser extracted %d transactions from %d pages", len(transactions), len(pdf.pages))
+        log.info("FairMoney statement parser extracted %d transactions from %d pages", len(transactions), len(pdf))
         return transactions
