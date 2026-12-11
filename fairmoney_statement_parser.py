@@ -135,5 +135,28 @@ def parse_fairmoney_statement_pdf(file_bytes: bytes) -> list[dict]:
             "statement_balance": balance,
         })
 
+    # Reconcile bank fee rows with the preceding customer transaction in the
+    # same minute. FairMoney lists VAT and stamp duty as separate statement rows.
+    for tx in transactions:
+        tx["statement_provider_fee"] = float(tx.get("statement_charge") or 0.0)
+
+    for fee_row in transactions:
+        desc = fee_row.get("description", "").lower()
+        if fee_row.get("type") != "INTERNAL" or not (
+            "vat charge" in desc or "stamp duty" in desc
+        ):
+            continue
+        for customer_tx in reversed(transactions):
+            if (
+                customer_tx is fee_row:
+                    break
+            if (
+                customer_tx.get("date") == fee_row.get("date")
+                and customer_tx.get("time") == fee_row.get("time")
+                and customer_tx.get("type") not in ("INTERNAL", "UNKNOWN", "REVERSAL")
+            ):
+                customer_tx["statement_provider_fee"] += float(fee_row.get("amount") or 0.0)
+                break
+
     log.info("FairMoney PDF parser: extracted %d transactions", len(transactions))
     return transactions
