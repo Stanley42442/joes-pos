@@ -43,7 +43,7 @@ def validate_env() -> list[str]:
     ai_keys = ["GEMINI_API_KEY", "GROQ_API_KEY", "CEREBRAS_API_KEY"]
     missing = [k for k in required if not os.environ.get(k)]
     if not any(os.environ.get(k) for k in ai_keys):
-        missing.append("(one of GEMINI_API_KEY / GROQ_API_KEY / TOGETHER_API_KEY)")
+        missing.append("(one of GEMINI_API_KEY / GROQ_API_KEY / CEREBRAS_API_KEY)")
     return missing
 
 
