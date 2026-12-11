@@ -69,7 +69,7 @@ def _classify(description: str) -> tuple[str, Optional[str]]:
     for pattern, category, direction in DESCRIPTION_MAP:
         if re.search(pattern, desc_lower):
             return category, direction
-    return "TRANSFER", None
+    return "UNKNOWN", None
 
 
 # ---------------------------------------------------------------------------
@@ -170,6 +170,9 @@ def parse_opay_excel(file_bytes: bytes) -> list[dict]:
         idx_debit  = get_col("debit(₦)", "debit", "debit(ngn)", "debit amount")
         idx_credit = get_col("credit(₦)", "credit", "credit(ngn)", "credit amount")
         idx_ref    = get_col("transaction reference", "reference", "txn ref", "txn id")
+        idx_value_date = get_col("value date")
+        idx_balance = get_col("balance after(₦)", "balance after", "balance")
+        idx_channel = get_col("channel")
 
         if None in (idx_date, idx_desc):
             return []
@@ -187,6 +190,9 @@ def parse_opay_excel(file_bytes: bytes) -> list[dict]:
             debit_val   = _parse_amount_excel(row[idx_debit]  if idx_debit  is not None else None)
             credit_val  = _parse_amount_excel(row[idx_credit] if idx_credit is not None else None)
             reference   = str(row[idx_ref]).strip() if (idx_ref is not None and row[idx_ref]) else None
+            value_date, _ = _parse_date_excel(row[idx_value_date] if idx_value_date is not None else None)
+            balance_after = _parse_amount_excel(row[idx_balance] if idx_balance is not None else None)
+            channel = str(row[idx_channel]).strip() if idx_channel is not None and row[idx_channel] else None
 
             if credit_val is not None and debit_val is None:
                 amount, direction = credit_val, "CREDIT"
@@ -202,17 +208,25 @@ def parse_opay_excel(file_bytes: bytes) -> list[dict]:
             if desc_direction == "CREDIT" and category == "DEPOSIT":
                 direction = "CREDIT"
 
+            account_type = "SAVINGS" if "saving" in ws.title.lower() else "WALLET"
             rows_out.append({
-                "type":        category,
-                "direction":   direction,
-                "amount":      amount,
-                "status":      "SUCCESS",
-                "provider":    "OPay",
-                "terminal_id": None,
-                "reference":   reference,
-                "date":        date_str,
-                "time":        time_str,
-                "description": description,
+                "type":           category,
+                "direction":      direction,
+                "amount":         amount,
+                "debit":          debit_val,
+                "credit":         credit_val,
+                "charge":         None,
+                "balance_after":  balance_after,
+                "channel":        channel,
+                "account_type":   account_type,
+                "value_date":     value_date,
+                "status":         "SUCCESS",
+                "provider":       "OPay",
+                "terminal_id":    None,
+                "reference":      reference,
+                "date":           date_str,
+                "time":           time_str,
+                "description":    description,
             })
         return rows_out
 
@@ -224,8 +238,9 @@ def parse_opay_excel(file_bytes: bytes) -> list[dict]:
     for sheet_name in wb.sheetnames:
         sheet_txns = _parse_sheet(wb[sheet_name])
         for tx in sheet_txns:
-            # Deduplicate within the workbook by reference+date
-            dedup_key = (tx.get("reference"), tx.get("date"))
+            # Account is part of identity: wallet and savings can legitimately
+            # contain the same reference/date for the two sides of a movement.
+            dedup_key = (tx.get("account_type"), tx.get("reference"), tx.get("date"), tx.get("time"))
             if dedup_key in seen_refs:
                 continue
             seen_refs.add(dedup_key)
