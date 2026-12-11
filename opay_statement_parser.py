@@ -49,6 +49,9 @@ DESCRIPTION_MAP = [
     (r"opay card payment",                       "INTERNAL",    "DEBIT"),
     (r"reversal",                                "INTERNAL",    "CREDIT"),
     # ── Genuine customer POS service transactions ──
+    # Card purchases are cash withdrawals for fee calculation; treating them
+    # as transfers incorrectly applies transfer stamp duty to large POS amounts.
+    (r"pos card purchase|pos purchase|card purchase|withdrawal and payment", "WITHDRAWAL", "DEBIT"),
     (r"transfer (from|received)",                "TRANSFER",    "CREDIT"),
     (r"transfer from (opay|bank)",               "TRANSFER",    "CREDIT"),
     (r"transfer (to|sent|out)",                  "TRANSFER",    "DEBIT"),
