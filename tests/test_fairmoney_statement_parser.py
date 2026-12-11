@@ -24,7 +24,7 @@ def _fairmoney_pdf():
         (40, 145, "02:33 AM"),
         (100, 145, "0314"),
     ]:
-        page.insert_text((x, y), text, fontsize=8)
+        page.insert_text((x, y), text, fontsize=6.5)
     data = doc.tobytes()
     doc.close()
     return data
